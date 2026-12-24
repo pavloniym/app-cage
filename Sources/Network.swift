@@ -5,6 +5,7 @@ import Virtualization
 enum Launch {
     case desktop
     case provision
+    case coherence
 }
 
 struct Event: Identifiable {

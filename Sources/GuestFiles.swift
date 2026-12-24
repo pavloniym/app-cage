@@ -2,14 +2,13 @@ import SwiftUI
 
 struct GuestFiles: View {
     @ObservedObject var bridge: Bridge
-    let active: Bool
-    let integrated: Bool
+    @ObservedObject var manager: Manager
     @State private var filter = ""
     @State private var monitoring = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if bridge.connected {
+            if manager.canOpenWindows {
                 HStack {
                     Picker("", selection: $monitoring) {
                         Text("Обзор диска").tag(false)
@@ -32,14 +31,18 @@ struct GuestFiles: View {
                 }
                 if bridge.busy { ProgressView().controlSize(.small) }
             } else {
-                ContentUnavailableView("Файлы гостевой системы", systemImage: "folder.badge.gearshape",
-                    description: Text(!integrated ? "Включите гостевой компонент в разделе «Папки и окна» и примените настройки через Install.command." :
-                                        active ? "Войдите в рабочую macOS. Если компонент ещё не установлен, запустите Install.command с установочного диска." : "Запустите контейнер и войдите в рабочую macOS."))
+                ContentUnavailableView {
+                    Label("Файлы гостевой системы", systemImage: "folder.badge.gearshape")
+                } description: {
+                    Text("Для доступа к файлам нужна работающая macOS с подключённым гостевым компонентом.")
+                } actions: {
+                    Button("Перейти к настройке Coherence") { manager.page = .sharing }
+                }
             }
             if let message = bridge.message { Hint(message) }
         }
         .padding(20)
-        .task(id: bridge.connected) { if bridge.connected && bridge.path.isEmpty { bridge.browse("") } }
+        .task(id: manager.canOpenWindows) { if manager.canOpenWindows && bridge.path.isEmpty { bridge.browse("") } }
     }
 
     @ViewBuilder private var writers: some View {

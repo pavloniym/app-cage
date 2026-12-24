@@ -35,7 +35,7 @@ enum Machine {
         let file = try FileHandle(forWritingTo: disk)
         try file.truncate(atOffset: UInt64(profile.disk) << 30)
         try file.close()
-        let vm = try make(profile: profile, info: info, directory: dir)
+        let vm = VZVirtualMachine(configuration: try configuration(profile: profile, info: info, directory: dir))
         let installer = VZMacOSInstaller(virtualMachine: vm, restoringFromImageAt: image.url)
         observe(installer.progress)
         try await installer.install()
@@ -44,9 +44,10 @@ enum Machine {
         try base.provision(profile)
     }
 
-    static func make(profile: Profile, info: MachineInfo, directory: URL,
-                     interfaces: [VZNetworkDeviceConfiguration] = [],
-                     folders: [String: VZSharedDirectory] = [:], media: URL? = nil, integration: Bool = false) throws -> VZVirtualMachine {
+    static func configuration(profile: Profile, info: MachineInfo, directory: URL,
+                              interfaces: [VZNetworkDeviceConfiguration] = [],
+                              folders: [String: VZSharedDirectory] = [:], media: URL? = nil,
+                              integration: Bool = false) throws -> VZVirtualMachineConfiguration {
         guard let model = VZMacHardwareModel(dataRepresentation: info.model), model.isSupported,
               let id = VZMacMachineIdentifier(dataRepresentation: info.identity) else {
             throw CageError("Оборудование виртуальной машины несовместимо с этим Mac.")
@@ -81,6 +82,6 @@ enum Machine {
             config.directorySharingDevices = [device]
         }
         try config.validate()
-        return VZVirtualMachine(configuration: config)
+        return config
     }
 }

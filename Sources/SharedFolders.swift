@@ -54,7 +54,7 @@ struct SharedFolders: View {
             }
             Hint("Доступ действует для всей гостевой системы. С отключённым режимом «Только чтение» изменения и удаления сразу применяются на Mac. Менять настройки можно после выключения.")
         }
-        .disabled(manager.locked)
+        .disabled(manager.settingsLocked)
     }
 
     private func rename(_ id: UUID) {
@@ -63,7 +63,7 @@ struct SharedFolders: View {
     }
 
     private func update(_ id: UUID, change: (inout Folder) -> Void) {
-        guard !manager.locked, let index = profile.folders.firstIndex(where: { $0.id == id }) else { return }
+        guard !manager.settingsLocked, let index = profile.folders.firstIndex(where: { $0.id == id }) else { return }
         var copy = profile
         change(&copy.folders[index])
         do {

@@ -114,6 +114,8 @@ struct Profile: Codable, Identifiable, Equatable {
     var folders: [Folder] = []
 
     var root: URL { location.appendingPathComponent(id.uuidString, isDirectory: true) }
+    var sleepFile: URL { directory(.desktop).appendingPathComponent("Sleep.vzvmsave") }
+    var sleeping: Bool { FileManager.default.fileExists(atPath: sleepFile.path) }
     func directory(_ role: Role) -> URL { root.appendingPathComponent(role.rawValue, isDirectory: true) }
     func installed(_ role: Role) -> Bool {
         FileManager.default.fileExists(atPath: directory(role).appendingPathComponent("Machine.json").path)

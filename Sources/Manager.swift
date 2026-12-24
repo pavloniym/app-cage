@@ -16,6 +16,8 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
     private var scratch: URL?
     private var download: URLSessionDownloadTask?
     private var canSave = true
+    private var stateObserver: NSKeyValueObservation?
+    private var shutdownWait: Task<Void, Never>?
     let bridge = Bridge()
     @Published var profiles: [Profile] = [] { didSet { save() } }
     @Published var selected: UUID? {
@@ -34,6 +36,9 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
     @Published var page = Page.overview
     @Published var creating = false
     @Published var choosingWindow = false
+    @Published var confirmingPowerOff = false
+    @Published private(set) var shutdownRequested = false
+    @Published private(set) var sleepRestriction: String?
     @Published var error: String?
     @Published var activity: String?
     @Published var progress: Progress?
@@ -50,15 +55,49 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
     var running: Bool { !machines.isEmpty }
     var blocked: Bool { networkFailed || (running && launch == .desktop && profile?.mode == .protected && !tunnelOnline) }
     var locked: Bool { running || activity != nil }
-    var status: String {
-        if let activity { return activity }
-        if networkFailed { return "Сетевой канал остановлен" }
-        if launch == .provision { return "Настройка macOS · без сети" }
-        if running && profile?.mode == .protected {
-            return tunnelOnline ? "VPN · туннель проверен" : "Сеть заблокирована · повторная проверка VPN"
+    var sleeping: Bool { !running && profile?.sleeping == true }
+    var settingsLocked: Bool { locked || sleeping }
+    var desktop: VZVirtualMachine? { machines[.desktop] }
+    var canPause: Bool { activity == nil && !shutdownRequested && !bridge.busy && desktop?.canPause == true }
+    var canResume: Bool { activity == nil && desktop?.canResume == true }
+    var canSleep: Bool { sleepRestriction == nil && (canPause || canResume) }
+    var canShutDown: Bool { activity == nil && !shutdownRequested && desktop?.canRequestStop == true }
+    var canForce: Bool { activity == nil && desktop?.canStop == true }
+    var canOpenWindows: Bool { desktop?.state == .running && activity == nil && !shutdownRequested && bridge.connected }
+
+    var power: PowerState {
+        guard let desktop else {
+            if launch != nil { return sleeping ? .restoring : .starting }
+            return sleeping ? .sleeping : .off
         }
-        if running { return profile?.mode.title ?? "Запущено" }
-        return "Выключено"
+        switch desktop.state {
+        case .running: return shutdownRequested ? .requested : .running
+        case .starting: return .starting
+        case .stopped: return .off
+        case .pausing: return .pausing
+        case .paused: return .paused
+        case .resuming: return .resuming
+        case .saving: return .saving
+        case .restoring: return .restoring
+        case .stopping: return .shuttingDown
+        case .error: return .failed
+        @unknown default: return .unknown
+        }
+    }
+
+    var networkStatus: String {
+        if networkFailed { return "Сетевой канал остановлен" }
+        if launch == .provision || launch == .coherence { return "Установка · без сети" }
+        if running && profile?.mode == .protected {
+            return tunnelOnline ? "VPN подключён" : "Сеть заблокирована"
+        }
+        return running ? "Без сети" : "Сеть отключена"
+    }
+
+    func openCoherence() {
+        viewing = nil
+        if canOpenWindows { choosingWindow = true }
+        else { page = .sharing }
     }
 
     override init() {
@@ -96,7 +135,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
     }
 
     func remove(_ profile: Profile) {
-        guard !locked else { return }
+        guard !locked, !profile.sleeping else { return }
         do {
             try fm.trashItem(at: profile.root, resultingItemURL: nil)
             for item in profile.vpn?.profiles ?? [] {
@@ -214,7 +253,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
     }
 
     func install(base: SystemBase? = nil) {
-        guard !locked, let profile, !profile.installed(.desktop) else { return }
+        guard !settingsLocked, let profile, !profile.installed(.desktop) else { return }
         activity = "Подготовка диска…"
         Task {
             defer { finishActivity() }
@@ -257,7 +296,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
     }
 
     func checkVPN() {
-        guard !locked, let profile, profile.mode == .protected else { return }
+        guard !settingsLocked, let profile, profile.mode == .protected else { return }
         events = []
         vpnCheck = nil
         activity = "Проверка профиля…"
@@ -271,7 +310,10 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
     }
 
     func start(_ action: Launch) {
-        guard !locked, let profile else { return }
+        guard !locked, let profile, profile.installed(.desktop) else { return }
+        let restore = profile.sleeping
+        guard !restore || action == .desktop else { return }
+        guard action != .coherence || profile.integration else { return }
         vpnCheck = nil
         launch = action
         activity = "Подготовка системы…"
@@ -295,15 +337,43 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
                     activity = "Создание установочного диска…"
                     let dir = profile.root.appendingPathComponent("Media-" + UUID().uuidString)
                     scratch = dir
-                    media = try await Task.detached { try Media.build(profile, in: dir) }.value
+                    media = try await Task.detached {
+                        try Media.build(profile, in: dir, componentOnly: action == .coherence)
+                    }.value
                 }
-                activity = "Запуск рабочей macOS…"
-                let vm = try Machine.make(profile: profile, info: info, directory: directory,
-                                          interfaces: interfaces, folders: shares, media: media,
-                                          integration: action == .desktop && profile.integration)
+                activity = restore ? "Восстановление сеанса…" : "Запуск рабочей macOS…"
+                let config = try Machine.configuration(profile: profile, info: info, directory: directory,
+                                                       interfaces: interfaces, folders: shares, media: media,
+                                                       integration: action == .desktop && profile.integration)
+                if action != .desktop {
+                    sleepRestriction = "Сон недоступен с установочным диском. Завершите настройку и выключите macOS."
+                } else {
+                    do { try config.validateSaveRestoreSupport() }
+                    catch {
+                        if restore { throw error }
+                        sleepRestriction = "Сон недоступен с текущими устройствами. " + error.localizedDescription
+                    }
+                }
+                let vm = VZVirtualMachine(configuration: config)
                 vm.delegate = self
+                stateObserver = vm.observe(\.state, options: [.new]) { [weak self] _, _ in
+                    Task { @MainActor in self?.objectWillChange.send() }
+                }
                 machines[.desktop] = vm
-                try await vm.start()
+                if restore {
+                    try await vm.restoreMachineStateFrom(url: profile.sleepFile)
+                    guard desktop === vm, vm.canResume else { throw CageError("Сеанс не восстановлен.") }
+                    // A saved memory image must never be replayed against a disk that has advanced.
+                    try fm.removeItem(at: profile.sleepFile)
+                    do { try await vm.resume() }
+                    catch {
+                        viewing = .desktop
+                        self.error = "Сеанс восстановлен на паузе. Нажмите «Продолжить». " + error.localizedDescription
+                        return
+                    }
+                } else {
+                    try await vm.start()
+                }
                 guard machines[.desktop] === vm else { throw CageError("Запуск прерван.") }
                 bridge.attach(vm)
                 viewing = .desktop
@@ -314,25 +384,94 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
                     if vm.state == .stopped || vm.state == .error { ended(vm) }
                 }
                 if !running { cleanup() }
-                self.error = error.localizedDescription
+                self.error = (restore && profile.sleeping ? "Сеанс сохранён на диске. Пробуждение не удалось. " : "") + error.localizedDescription
             }
         }
     }
 
-    func stop(force: Bool = false) {
-        guard running, activity == nil else { return }
-        activity = "Выключение…"
+    func pause() {
+        guard canPause, let vm = desktop else { return }
+        activity = "Приостановка…"
+        Task {
+            defer { activity = nil }
+            do {
+                try await vm.pause()
+                if desktop === vm { bridge.detach(); choosingWindow = false }
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    func resume() {
+        guard canResume, let vm = desktop, let profile else { return }
+        activity = "Возобновление…"
+        Task {
+            defer { activity = nil }
+            do {
+                if profile.sleeping { try fm.removeItem(at: profile.sleepFile) }
+                try await vm.resume()
+                if desktop === vm { bridge.attach(vm) }
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    func sleep() {
+        guard canSleep, let vm = desktop, let profile, !profile.sleeping else { return }
+        let tmp = profile.directory(.desktop).appendingPathComponent(".Sleep-\(UUID().uuidString).vzvmsave")
+        activity = "Сохранение сеанса на диск…"
         Task {
             defer { finishActivity() }
-            for vm in Array(machines.values) {
-                do {
-                    if force {
-                        if vm.canStop { try await vm.stop() }
-                        if vm.state == .stopped || vm.state == .error { ended(vm) }
-                    } else if vm.canRequestStop { try vm.requestStop() }
-                } catch { self.error = error.localizedDescription }
+            do {
+                if vm.canPause { try await vm.pause() }
+                guard desktop === vm, vm.state == .paused else { throw CageError("Машина не на паузе.") }
+                bridge.detach()
+                choosingWindow = false
+                try await vm.saveMachineStateTo(url: tmp)
+                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+                guard desktop === vm, vm.canStop else { throw CageError("Не удалось завершить сеанс.") }
+                try fm.moveItem(at: tmp, to: profile.sleepFile)
+                try await vm.stop()
+                ended(vm)
+            } catch {
+                try? fm.removeItem(at: tmp)
+                let hint = vm.state == .paused ? "Машина осталась на паузе. Нажмите «Продолжить». " : ""
+                self.error = "Не удалось перевести машину в сон. " + hint + error.localizedDescription
             }
         }
+    }
+
+    func discardSleep() {
+        guard !locked, sleeping, let profile else { return }
+        do {
+            try fm.removeItem(at: profile.sleepFile)
+            refreshStorage()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func stop(force: Bool = false) {
+        guard let vm = desktop else { return }
+        if force {
+            guard canForce else { return }
+            activity = "Отключение питания…"
+            Task {
+                defer { finishActivity() }
+                do {
+                    try await vm.stop()
+                    ended(vm)
+                } catch { self.error = error.localizedDescription }
+            }
+            return
+        }
+        guard canShutDown else { return }
+        do {
+            try vm.requestStop()
+            shutdownRequested = true
+            shutdownWait = Task { [weak self, weak vm] in
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled, let self, let vm, self.desktop === vm else { return }
+                self.shutdownRequested = false
+                self.error = "macOS ещё работает. Проверьте диалоги на экране машины и повторите выключение."
+            }
+        } catch { self.error = error.localizedDescription }
     }
 
     private func disconnect() {
@@ -345,6 +484,12 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
     }
 
     private func cleanup() {
+        stateObserver = nil
+        shutdownWait?.cancel()
+        shutdownWait = nil
+        shutdownRequested = false
+        confirmingPowerOff = false
+        sleepRestriction = nil
         network?.close()
         network = nil
         router?.close()
@@ -374,11 +519,13 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
         self.error = error.localizedDescription
     }
     func virtualMachine(_ virtualMachine: VZVirtualMachine, networkDevice: VZNetworkDevice,
-                        attachmentWasDisconnectedWithError error: Error) { disconnect() }
+                        attachmentWasDisconnectedWithError error: Error) {
+        if desktop === virtualMachine && virtualMachine.state == .running { disconnect() }
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if locked {
-            error = "Перед выходом завершите операцию и выключите рабочую macOS."
+            error = "Перед выходом завершите операцию и переведите машину в сон или выключите её."
             showMain()
             return .terminateCancel
         }

@@ -9,6 +9,7 @@ struct Detail: View {
     var body: some View {
         VStack(spacing: 0) {
             header
+            PowerHint(manager: manager).padding(.horizontal, 26).padding(.bottom, 10)
             Picker("", selection: $manager.page) {
                 ForEach(Page.allCases) { page in Text(page.rawValue).tag(page) }
             }
@@ -30,7 +31,7 @@ struct Detail: View {
                 GeometryReader { area in
                     Group {
                         if manager.page == .events { journal }
-                        else { GuestFiles(bridge: bridge, active: manager.running, integrated: profile.integration) }
+                        else { GuestFiles(bridge: bridge, manager: manager) }
                     }
                     .frame(width: area.size.width, height: area.size.height)
                 }
@@ -59,21 +60,25 @@ struct Detail: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text(profile.name).font(.title.bold()).lineLimit(1)
                 HStack(spacing: 6) {
-                    Circle().fill(manager.blocked ? .orange : manager.running ? Color.accent : .secondary).frame(width: 7, height: 7)
-                    Text(manager.status).lineLimit(1)
-                    if !manager.running { Text("·  \(profile.cores) CPU  ·  \(profile.ram) ГиБ RAM") }
-                }.font(.callout).foregroundStyle(.secondary)
-            }
-            Spacer()
-            if manager.running {
-                ForEach(Role.allCases) { role in
-                    if manager.machines[role] != nil {
-                        Button { manager.viewing = role } label: { Label(role == .desktop ? "Экран" : "Шлюз", systemImage: role.icon) }
+                    PowerBadge(state: manager.power)
+                    if manager.running {
+                        Text(manager.networkStatus).foregroundStyle(manager.blocked ? Color.orange : .secondary)
+                    } else if !manager.sleeping {
+                        Text("·  \(profile.cores) CPU  ·  \(profile.ram) ГиБ RAM").foregroundStyle(.secondary)
                     }
-                }
-                Button { manager.stop() } label: { Image(systemName: "power") }.help("Запросить выключение")
+                }.font(.callout).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if manager.running {
+                Button { manager.viewing = .desktop } label: { Label("Экран", systemImage: "desktopcomputer") }
+                MachineControls(manager: manager, bridge: bridge)
             } else {
-                Button { manager.start(.desktop) } label: { Label("Запустить", systemImage: "play.fill") }
+                if manager.page != .sharing {
+                    Button { manager.openCoherence() } label: { Label("Coherence", systemImage: "macwindow.on.rectangle") }
+                }
+                Button { manager.start(.desktop) } label: {
+                    Label(manager.sleeping ? "Разбудить" : "Запустить", systemImage: manager.sleeping ? "sun.max.fill" : "play.fill")
+                }
                 .buttonStyle(.borderedProminent).controlSize(.large)
                 .disabled(manager.locked || !profile.installed(.desktop) ||
                           (profile.mode == .protected && profile.vpn?.active?.pinned != true))
@@ -125,7 +130,7 @@ struct Detail: View {
                 }
             }
             Hint("Язык и часовой пояс можно применить через Install.command в разделе «Папки и окна» или задать внутри macOS.")
-        }.disabled(manager.locked)
+        }.disabled(manager.settingsLocked)
     }
 
     private var route: String {
@@ -138,25 +143,12 @@ struct Detail: View {
     }
 
     @ViewBuilder private var sharing: some View {
+        CoherencePanel(profile: $profile, manager: manager, bridge: bridge)
         SharedFolders(profile: $profile, manager: manager)
-        Panel("Отдельные окна и файлы гостевой macOS", "macwindow.on.rectangle") {
-            Toggle("Включить гостевой компонент", isOn: $profile.integration).toggleStyle(.switch).disabled(manager.locked)
-            Hint("По кнопке «Отдельное окно» App Cage получает список программ из запущенной macOS. Окно показывает часть общего экрана VM. Для меню и диалогов может понадобиться весь экран.")
-            if manager.running {
-                Label(bridge.connected ? "Компонент подключён" : "Компонент не подключён",
-                      systemImage: bridge.connected ? "checkmark.circle" : "circle.dotted")
-                if bridge.connected {
-                    Button("Отдельное окно…") { manager.choosingWindow = true }.disabled(bridge.busy)
-                }
-                if let message = bridge.message { Hint(message) }
-            }
-        }
-        Panel("Установка и обновление компонента", "opticaldisc") {
-            Hint("Этот шаг нужен только для настройки компонента, языка или часового пояса.")
-            Text("1. Запустите рабочую macOS с установочным диском без сети и общих папок.\n2. Внутри неё откройте Finder → Install → Install.command. Введите пароль гостевой учётной записи.\n3. Выключите гостевую систему. Для обычной работы нажмите «Запустить».")
-                .font(.callout).lineSpacing(5).fixedSize(horizontal: false, vertical: true)
+        Panel("Язык, часовой пояс и удаление компонента", "opticaldisc") {
+            Hint("Для применения языка и часового пояса откройте Install.command с диска Install и введите пароль администратора гостевой macOS. При выключенной интеграции команда также удалит компонент, при включённой — обновит.")
             Button("Запустить с установочным диском") { manager.start(.provision) }
-                .buttonStyle(.borderedProminent).disabled(manager.locked || !profile.installed(.desktop))
+                .disabled(manager.settingsLocked || !profile.installed(.desktop))
         }
     }
 
@@ -164,14 +156,14 @@ struct Detail: View {
         Panel("Выход в интернет", "network") {
             Picker("", selection: $profile.mode) {
                 ForEach(NetworkMode.allCases) { mode in Text(mode.title).tag(mode) }
-            }.pickerStyle(.segmented).labelsHidden().disabled(manager.locked)
+            }.pickerStyle(.segmented).labelsHidden().disabled(manager.settingsLocked)
             Hint(route)
             if profile.mode == .protected {
                 Hint("Перед запуском и во время работы шлюз проверяет DNS через VPN. Доступны TCP по IPv4 и DNS. UDP, QUIC и IPv6 заблокированы.")
             }
         }
         if profile.mode == .protected {
-            VPNView(profile: $profile, manager: manager).disabled(manager.locked)
+            VPNView(profile: $profile, manager: manager).disabled(manager.settingsLocked)
         }
     }
 

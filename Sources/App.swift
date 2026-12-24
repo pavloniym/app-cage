@@ -45,7 +45,9 @@ struct Tray: View {
 
     var body: some View {
         Text(manager.profile?.name ?? "App Cage")
-        Text(manager.status)
+        Text(manager.power.rawValue)
+        if manager.running { Text(manager.networkStatus) }
+        if let activity = manager.activity { Text(activity) }
         if manager.running, manager.launch == .desktop, manager.profile?.mode == .protected,
            let active = manager.profile?.vpn?.active { Text("Сервер · " + active.endpoint) }
         Divider()
@@ -53,18 +55,20 @@ struct Tray: View {
         ForEach(Role.allCases) { role in
             if manager.machines[role] != nil { Button(role.title) { show(role) } }
         }
-        if manager.running, bridge.connected {
+        if manager.profile != nil {
             Divider()
-            Button("Открыть в отдельном окне…") {
+            Button(manager.canOpenWindows ? "Coherence · открыть программу…" : "Настроить Coherence…") {
                 show(nil)
-                manager.choosingWindow = true
+                manager.openCoherence()
             }.disabled(bridge.busy)
             Button("Файлы гостевой системы") { manager.page = .files; show(nil) }
         }
         if manager.running {
             Divider()
             Button("Журнал сети") { manager.page = .events; show(nil) }
-            Button("Выключить контейнер") { manager.stop() }
+            PowerCommands(manager: manager)
+        } else if manager.sleeping {
+            Button("Разбудить") { show(nil); manager.start(.desktop) }.disabled(manager.locked)
         }
         Divider()
         Button("Завершить App Cage") { NSApp.terminate(nil) }.disabled(manager.locked)
@@ -148,6 +152,18 @@ struct Library: View {
         .alert("App Cage", isPresented: Binding(get: { manager.error != nil }, set: { if !$0 { manager.error = nil } })) {
             Button("Закрыть") { manager.error = nil }
         } message: { Text(manager.error ?? "") }
+        .alert(manager.sleeping ? "Сбросить сохранённый сеанс?" : "Принудительно выключить машину?",
+               isPresented: $manager.confirmingPowerOff) {
+            Button("Отмена", role: .cancel) {}
+            if manager.sleeping {
+                Button("Сбросить сеанс", role: .destructive) { manager.discardSleep() }
+            } else {
+                Button("Отключить питание", role: .destructive) { manager.stop(force: true) }
+            }
+        } message: {
+            Text(manager.sleeping ? "Содержимое памяти будет потеряно. При следующем запуске macOS загрузится заново. Диск останется на месте." :
+                 "macOS не успеет сохранить документы. Возможны потеря данных и повреждение файлов.")
+        }
         .alert("Переместить контейнер в Корзину?", isPresented: $removing) {
             Button("Отмена", role: .cancel) {}
             Button("В Корзину", role: .destructive) { if let profile = manager.profile { manager.remove(profile) } }
@@ -184,19 +200,17 @@ struct Library: View {
                             Image(systemName: item.mode.icon).font(.title3).frame(width: 24)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(item.name).lineLimit(1).font(.body.weight(.medium))
-                                Text(item.mode.title).font(.caption).foregroundStyle(.secondary)
+                                let state = item.id == manager.selected ? manager.power : (item.sleeping ? .sleeping : .off)
+                                PowerBadge(state: state).font(.caption)
                             }
                             .frame(minWidth: 106, maxWidth: .infinity, alignment: .leading)
-                            if item.id == manager.selected && manager.running {
-                                Circle().fill(manager.blocked ? Color.orange : .mint).frame(width: 7, height: 7)
-                            }
                         }.tag(item.id).padding(.vertical, 5)
                     }
                 }
             }.listStyle(.sidebar)
             if let profile = manager.profile {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label(manager.status, systemImage: manager.running ? "circle.fill" : "circle")
+                    Label(manager.running ? manager.networkStatus : profile.mode.title, systemImage: profile.mode.icon)
                         .font(.caption.weight(.medium)).lineLimit(2)
                     if let bytes = try? profile.location.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity {
                         Text("Свободно \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))")
@@ -208,7 +222,7 @@ struct Library: View {
             HStack {
                 Button { manager.creating = true } label: { Label("Создать", systemImage: "plus") }
                 Spacer()
-                Button { removing = true } label: { Image(systemName: "trash") }.disabled(manager.profile == nil)
+                Button { removing = true } label: { Image(systemName: "trash") }.disabled(manager.profile == nil || manager.sleeping)
             }.buttonStyle(.plain).padding(16).disabled(manager.locked)
         }
     }
@@ -296,33 +310,36 @@ struct Console: View {
     let role: Role
     @ObservedObject var manager: Manager
     @ObservedObject var bridge: Bridge
-    @State private var force = false
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 16) {
+            HStack(spacing: 12) {
                 Button { manager.viewing = nil } label: { Label("Контейнер", systemImage: "chevron.left") }
-                Label(role.title, systemImage: role.icon).foregroundStyle(.secondary)
+                Text(manager.profile?.name ?? role.title).fontWeight(.semibold).lineLimit(1)
+                PowerBadge(state: manager.power)
+                Text(manager.networkStatus).font(.callout).foregroundStyle(manager.blocked ? Color.orange : .secondary)
                 Spacer()
-                if bridge.connected {
-                    Button { manager.choosingWindow = true } label: { Label("Отдельное окно", systemImage: "macwindow") }
-                        .disabled(bridge.busy)
-                }
-                Text(manager.status).font(.callout).foregroundStyle(.secondary)
-                Menu {
-                    Button("Запросить выключение") { manager.stop() }
-                    Button("Отключить питание…", role: .destructive) { force = true }
-                } label: { Image(systemName: "power") }.fixedSize()
+                MachineControls(manager: manager, bridge: bridge)
             }.padding(12)
+            if let activity = manager.activity {
+                HStack { ProgressView().controlSize(.small); Text(activity) }.padding(.bottom, 10)
+            } else {
+                PowerHint(manager: manager).padding(.horizontal, 12).padding(.bottom, 6)
+            }
             if manager.launch != .desktop {
-                Text("После настройки учётной записи откройте Finder → Install → Install.command. Затем выключите гостевую macOS.")
+                Text("Внутри macOS откройте Finder → Install → Install.command. После Done выключите macOS и нажмите «Запустить».")
                     .font(.callout).padding(.bottom, 10)
             }
-            MachineDisplay(machine: vm).id(role).background(.black)
+            if manager.power == .paused {
+                VStack(spacing: 16) {
+                    Image(systemName: "pause.circle").font(.system(size: 48))
+                    Text("Машина на паузе").font(.title2.bold())
+                    Button("Продолжить работу") { manager.resume() }
+                        .buttonStyle(.borderedProminent).disabled(!manager.canResume)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.panel)
+            } else {
+                MachineDisplay(machine: vm).id(role).background(.black)
+            }
         }
-        .alert("Принудительно выключить контейнер?", isPresented: $force) {
-            Button("Отмена", role: .cancel) {}
-            Button("Отключить", role: .destructive) { manager.stop(force: true) }
-        } message: { Text("Несохранённые данные могут быть потеряны.") }
     }
 }

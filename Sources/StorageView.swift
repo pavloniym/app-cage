@@ -45,7 +45,7 @@ struct StorageView: View {
                     Text(url.lastPathComponent).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
-        }.disabled(manager.locked)
+        }.disabled(manager.settingsLocked)
 
         Panel("Место на диске", "internaldrive") {
             if let usage = manager.usage {
