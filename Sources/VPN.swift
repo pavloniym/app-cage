@@ -7,6 +7,11 @@ struct VPNProfile: Codable, Equatable, Identifiable {
     let name: String
     let endpoint: String
     let transport: String
+
+    var pinned: Bool {
+        guard let host = endpoint.split(separator: ":").first else { return false }
+        return VPNConnection.publicIPv4(String(host))
+    }
 }
 
 struct VPNCollection: Codable, Equatable {
@@ -73,6 +78,7 @@ struct VPNConnection {
 
     init(profile: VPNProfile) throws {
         try self.init(secret: VPNSecret.read(profile.id))
+        guard !needsDNS else { throw CageError("Откройте настройки профиля VPN и сохраните IPv4 сервера.") }
         guard endpoint == profile.endpoint else { throw CageError("Адрес профиля изменился. Сохраните его ещё раз.") }
     }
 
@@ -167,14 +173,6 @@ struct VPNConnection {
         return try Self.encode(packet)
     }
 
-    // Send credentials only after the temporary resolver uplink has been closed.
-    func resolved(_ ip: String) throws -> (endpoint: String, packet: Data) {
-        guard needsDNS, Self.publicIPv4(ip) else {
-            throw CageError("Linux-шлюз не получил публичный IPv4 сервера VPN.")
-        }
-        return ("\(ip):\(port)", try Self.encode(["Config": configuration(ip)]))
-    }
-
     private static func encode(_ packet: [String: Any]) throws -> Data {
         let data = try JSONSerialization.data(withJSONObject: packet)
         guard data.count < 32768 else { throw CageError("Слишком большой профиль VPN.") }
@@ -190,7 +188,7 @@ struct VPNConnection {
         }
     }
 
-    private static func publicIPv4(_ ip: String) -> Bool {
+    static func publicIPv4(_ ip: String) -> Bool {
         let bytes = ip.split(separator: ".").compactMap { UInt8($0) }
         guard bytes.count == 4, bytes.map(String.init).joined(separator: ".") == ip,
               (1..<224).contains(bytes[0]), ![10, 127].contains(bytes[0]) else { return false }

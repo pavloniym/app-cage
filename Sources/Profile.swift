@@ -14,20 +14,25 @@ enum Role: String, Codable, CaseIterable, Identifiable {
 }
 
 enum NetworkMode: String, Codable, CaseIterable, Identifiable {
-    case offline, protected, direct
+    case offline, protected
+
+    init(from decoder: Decoder) throws {
+        // Old "direct" profiles and unknown modes never acquire an adapter.
+        let value = try decoder.singleValueContainer().decode(String.self)
+        self = NetworkMode(rawValue: value) ?? .offline
+    }
+
     var id: String { rawValue }
     var title: String {
         switch self {
         case .offline: return "Без сети"
         case .protected: return "Через VPN"
-        case .direct: return "Напрямую"
         }
     }
     var icon: String {
         switch self {
         case .offline: return "wifi.slash"
         case .protected: return "lock.shield"
-        case .direct: return "globe"
         }
     }
 }
@@ -36,6 +41,10 @@ struct Folder: Codable, Identifiable, Equatable {
     let id: UUID
     let url: URL
     var readOnly = true
+    var alias: String?
+    static let mount = "/Volumes/My Shared Files"
+    var name: String { alias ?? url.lastPathComponent }
+    var guestPath: String { Self.mount + "/" + name }
     let inode: UInt64
     let volume: UInt64
 
@@ -58,14 +67,28 @@ struct Folder: Codable, Identifiable, Equatable {
         guard current.url.path == url.path, current.inode == inode, current.volume == volume else {
             throw CageError("Папка была заменена или перемещена. Выберите её заново.\n\(path)")
         }
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let fm = FileManager.default
+        guard fm.isReadableFile(atPath: path), fm.isExecutableFile(atPath: path),
+              readOnly || fm.isWritableFile(atPath: path) else {
+            throw CageError("У App Cage нет запрошенного доступа к папке. Проверьте права на Mac.\n\(path)")
+        }
+        let home = fm.homeDirectoryForCurrentUser
         let protected = storage + [Profile.library, Bundle.main.bundleURL, home.appendingPathComponent("Library/Keychains"),
                                    home.appendingPathComponent(".ssh"), home.appendingPathComponent(".gnupg")]
-        guard path != "/", path != home.path, !protected.contains(where: {
-            let other = $0.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
-            let chosen = path.lowercased()
-            return other == chosen || other.hasPrefix(chosen + "/") || chosen.hasPrefix(other + "/")
-        }) else { throw CageError("Выберите отдельную рабочую папку без App Cage, дисков VM и хранилищ ключей.") }
+        guard path != "/", path != home.path, !protected.contains(where: { overlaps($0) }) else {
+            throw CageError("Выберите отдельную рабочую папку без App Cage, дисков VM и хранилищ ключей.")
+        }
+    }
+
+    func overlaps(_ other: URL) -> Bool {
+        func normalized(_ url: URL) -> String {
+            let path = url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+            let prefix = "/system/volumes/data"
+            if path == prefix { return "/" }
+            return path.hasPrefix(prefix + "/") ? String(path.dropFirst(prefix.count)) : path
+        }
+        let a = normalized(url), b = normalized(other)
+        return a == "/" || b == "/" || a == b || a.hasPrefix(b + "/") || b.hasPrefix(a + "/")
     }
 }
 
@@ -87,8 +110,6 @@ struct Profile: Codable, Identifiable, Equatable {
     var mode: NetworkMode = .offline
     var vpn: VPNCollection?
     var adapter = ""
-    var applications: [URL] = []
-    var autostart = false
     var integration = false
     var folders: [Folder] = []
 
@@ -102,10 +123,15 @@ struct Profile: Codable, Identifiable, Equatable {
         var result: [String: VZSharedDirectory] = [:]
         for folder in folders {
             try folder.validate(protecting: storage)
-            let name = folder.url.lastPathComponent
-            guard !name.hasPrefix("."), !result.keys.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }),
-                  !folders.contains(where: { $0.url.path.hasPrefix(folder.url.path + "/") }) else {
-                throw CageError("Выберите непересекающиеся папки с уникальными именами без точки в начале.")
+            let name = folder.name
+            guard !name.isEmpty, !name.hasPrefix("."), !name.contains("/"), !name.contains(":"),
+                  name.utf8.count <= 255, name.rangeOfCharacter(from: .controlCharacters) == nil,
+                  !result.keys.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) else {
+                throw CageError("Укажите уникальное имя папки без начальной точки, двоеточия или косой черты.")
+            }
+            try VZMultipleDirectoryShare.validateName(name)
+            guard !folders.contains(where: { $0.id != folder.id && folder.overlaps($0.url) }) else {
+                throw CageError("Нельзя одновременно подключить папку и её подкаталог или дважды выбрать одну папку.")
             }
             result[name] = VZSharedDirectory(url: folder.url, readOnly: folder.readOnly)
         }

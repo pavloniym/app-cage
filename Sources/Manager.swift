@@ -2,7 +2,7 @@ import AppKit
 import Virtualization
 
 enum Page: String, CaseIterable, Identifiable {
-    case overview = "Обзор", applications = "Приложения", network = "Сеть", files = "Файлы", events = "Журнал"
+    case overview = "Обзор", sharing = "Папки и окна", network = "Сеть", files = "Файлы", events = "Журнал"
     var id: String { rawValue }
 }
 
@@ -22,6 +22,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
         didSet {
             if selected != oldValue {
                 clearImage()
+                vpnCheck = nil
                 refreshStorage()
             }
         }
@@ -32,6 +33,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
     @Published var legacyUsage: DiskUsage?
     @Published var page = Page.overview
     @Published var creating = false
+    @Published var choosingWindow = false
     @Published var error: String?
     @Published var activity: String?
     @Published var progress: Progress?
@@ -41,17 +43,19 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
     @Published var launch: Launch?
     @Published var events: [Event] = []
     @Published var networkFailed = false
-    @Published var lastExit: String?
+    @Published var tunnelOnline = false
+    @Published var vpnCheck: String?
 
     var profile: Profile? { profiles.first { $0.id == selected } }
     var running: Bool { !machines.isEmpty }
+    var blocked: Bool { networkFailed || (running && launch == .desktop && profile?.mode == .protected && !tunnelOnline) }
     var locked: Bool { running || activity != nil }
     var status: String {
         if let activity { return activity }
         if networkFailed { return "Сетевой канал остановлен" }
-        if launch == .provision { return "Установка приложений · без сети" }
+        if launch == .provision { return "Настройка macOS · без сети" }
         if running && profile?.mode == .protected {
-            return lastExit == nil ? "Xray готов · подключений ещё нет" : "Шлюз · только разрешённые адреса"
+            return tunnelOnline ? "VPN · туннель проверен" : "Сеть заблокирована · повторная проверка VPN"
         }
         if running { return profile?.mode.title ?? "Запущено" }
         return "Выключено"
@@ -106,7 +110,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
     }
 
     private var protectedLocations: [URL] {
-        profiles.flatMap { [$0.root, SystemBase.folder($0.location)] + $0.applications } + [ownedImage].compactMap { $0 }
+        profiles.flatMap { [$0.root, SystemBase.folder($0.location)] } + [ipsw].compactMap { $0 }
     }
 
     func validate(_ profile: Profile) throws {
@@ -229,22 +233,61 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
         }
     }
 
+    private func startVPN(_ profile: Profile, mac: String) async throws -> Network {
+        guard let active = profile.vpn?.active else { throw CageError("Выберите профиль VPN.") }
+        let vpn = try VPNConnection(profile: active)
+        let network = Network()
+        self.network = network
+        network.onFailure = { [weak self] in self?.disconnect() }
+        network.onState = { [weak self] online in self?.tunnelOnline = online }
+        network.onEvents = { [weak self] batch in
+            guard let self else { return }
+            self.events = Array((self.events + batch).suffix(1000))
+        }
+        try network.prepareGateway(vpn, adapter: profile.adapter)
+        activity = "Запуск VPN-шлюза…"
+        let router = Router()
+        self.router = router
+        router.onFailure = { [weak self] in self?.disconnect() }
+        try await router.start(connection: vpn, network: network)
+        activity = "Проверка DNS через VPN…"
+        try await network.startLink(mac: mac)
+        guard !networkFailed, network.online else { throw CageError("Туннель недоступен. Выход заблокирован.") }
+        return network
+    }
+
+    func checkVPN() {
+        guard !locked, let profile, profile.mode == .protected else { return }
+        events = []
+        vpnCheck = nil
+        activity = "Проверка профиля…"
+        Task {
+            defer { cleanup(); activity = nil }
+            do {
+                _ = try await startVPN(profile, mac: VZMACAddress.randomLocallyAdministered().string)
+                vpnCheck = "Проверка пройдена. Получен DNS-ответ через VPN. Шлюз выключен."
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
     func start(_ action: Launch) {
         guard !locked, let profile else { return }
+        vpnCheck = nil
         launch = action
         activity = "Подготовка системы…"
         networkFailed = false
-        lastExit = nil
+        tunnelOnline = false
         events = []
         Task {
             defer { finishActivity() }
             do {
                 let directory = profile.directory(.desktop)
                 let info = try MachineInfo.read(directory)
-                var vpn: VPNConnection?
+                var interfaces = [VZNetworkDeviceConfiguration]()
                 if action == .desktop && profile.mode == .protected {
-                    guard let active = profile.vpn?.active else { throw CageError("Выберите профиль VPN.") }
-                    vpn = try VPNConnection(profile: active)
+                    let network = try await startVPN(profile, mac: info.mac)
+                    interfaces = network.interfaces(for: .desktop)
+                    guard interfaces.count == 1 else { throw CageError("Отсутствует VPN-канал.") }
                 }
                 let shares = action == .desktop ? try profile.shares(protecting: protectedLocations) : [:]
                 var media: URL?
@@ -254,34 +297,15 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
                     scratch = dir
                     media = try await Task.detached { try Media.build(profile, in: dir) }.value
                 }
-                let network = Network()
-                self.network = network
-                network.onFailure = { [weak self] in self?.disconnect() }
-                network.onEvents = { [weak self] batch in
-                    guard let self else { return }
-                    self.events = Array((self.events + batch).suffix(1000))
-                    if let latest = batch.last(where: { $0.source == "Шлюз" && $0.result == "connected" }) {
-                        self.lastExit = latest.target
-                    }
-                }
-                try network.prepare(profile, launch: action, info: info, vpn: vpn)
-                if let vpn {
-                    activity = vpn.needsDNS ? "Linux-шлюз определяет IPv4 и запускает Xray…" : "Загрузка Linux и запуск Xray…"
-                    let router = Router()
-                    self.router = router
-                    router.onFailure = { [weak self] in self?.disconnect() }
-                    try await router.start(connection: vpn, network: network)
-                }
-                guard !networkFailed else { throw CageError("Сетевой канал недоступен.") }
                 activity = "Запуск рабочей macOS…"
                 let vm = try Machine.make(profile: profile, info: info, directory: directory,
-                                          interfaces: network.interfaces(for: .desktop), folders: shares, media: media,
+                                          interfaces: interfaces, folders: shares, media: media,
                                           integration: action == .desktop && profile.integration)
                 vm.delegate = self
-                bridge.attach(vm)
                 machines[.desktop] = vm
                 try await vm.start()
                 guard machines[.desktop] === vm else { throw CageError("Запуск прерван.") }
+                bridge.attach(vm)
                 viewing = .desktop
             } catch {
                 network?.close()
@@ -314,6 +338,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
     private func disconnect() {
         guard !networkFailed else { return }
         networkFailed = true
+        tunnelOnline = false
         network?.close()
         router?.close()
         error = "Сетевой модуль остановлен. Сеть отключена до перезапуска контейнера."
@@ -325,10 +350,11 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
         router?.close()
         router = nil
         bridge.detach()
+        choosingWindow = false
         launch = nil
         viewing = nil
         networkFailed = false
-        lastExit = nil
+        tunnelOnline = false
         if let scratch { try? fm.removeItem(at: scratch) }
         scratch = nil
         refreshStorage()

@@ -33,7 +33,7 @@ struct GuestFiles: View {
                 if bridge.busy { ProgressView().controlSize(.small) }
             } else {
                 ContentUnavailableView("Файлы гостевой системы", systemImage: "folder.badge.gearshape",
-                    description: Text(!integrated ? "Включите гостевой компонент в разделе «Приложения» и примените настройки через Install.command." :
+                    description: Text(!integrated ? "Включите гостевой компонент в разделе «Папки и окна» и примените настройки через Install.command." :
                                         active ? "Войдите в рабочую macOS. Если компонент ещё не установлен, запустите Install.command с установочного диска." : "Запустите контейнер и войдите в рабочую macOS."))
             }
             if let message = bridge.message { Hint(message) }

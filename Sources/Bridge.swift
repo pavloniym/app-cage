@@ -157,88 +157,13 @@ final class Bridge: NSObject, ObservableObject, @preconcurrency VZVirtioSocketLi
         }
     }
 
-    func show(_ file: URL, on vm: VZVirtualMachine) {
-        let name = file.lastPathComponent
-        if let existing = windows[name] { existing.window?.makeKeyAndOrderFront(nil); return }
-        let controller = AppWindow(name: name, vm: vm, bridge: self)
-        controller.onClose = { [weak self] in self?.windows[name] = nil }
-        windows[name] = controller
+    func show(_ app: GuestApp, on vm: VZVirtualMachine, container: String) {
+        guard connected, vm.state == .running else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        if let existing = windows[app.path] { existing.window?.makeKeyAndOrderFront(nil); return }
+        let controller = AppWindow(app: app, container: container, vm: vm, bridge: self)
+        controller.onClose = { [weak self] in self?.windows[app.path] = nil }
+        windows[app.path] = controller
         controller.showWindow(nil)
-    }
-}
-
-// Focus mode uses Apple's VM view for every pixel and input event.
-// Only guest window geometry crosses the optional control socket.
-@MainActor
-final class AppWindow: NSWindowController, NSWindowDelegate {
-    let view = VZVirtualMachineView()
-    weak var bridge: Bridge?
-    let name: String
-    var onClose: (() -> Void)?
-    private var refresh: Task<Void, Never>?
-    private var frame: CGRect?
-    private var screen: CGSize?
-
-    init(name: String, vm: VZVirtualMachine, bridge: Bridge) {
-        self.name = name
-        self.bridge = bridge
-        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 980, height: 660),
-                              styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-        super.init(window: window)
-        window.title = String(name.dropLast(4)) + "  ·  App Cage"
-        window.minSize = .init(width: 440, height: 300)
-        window.center()
-        window.delegate = self
-        window.isReleasedWhenClosed = false
-        view.virtualMachine = vm
-        view.capturesSystemKeys = true
-        window.contentView?.wantsLayer = true
-        window.contentView?.layer?.masksToBounds = true
-        window.contentView?.addSubview(view)
-        layout()
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    func windowDidBecomeKey(_ notification: Notification) {
-        refresh?.cancel()
-        window?.makeFirstResponder(view)
-        refresh = Task { [weak self] in
-            var activate = true
-            while !Task.isCancelled, let self, let bridge = self.bridge {
-                if !bridge.busy {
-                    do {
-                        let result = try await bridge.request(activate ? .open : .bounds, self.name)
-                        guard !Task.isCancelled else { return }
-                        activate = false
-                        self.frame = result.frame
-                        self.screen = result.screen
-                        self.layout()
-                    } catch { bridge.message = error.localizedDescription; break }
-                }
-                try? await Task.sleep(nanoseconds: 300_000_000)
-            }
-        }
-    }
-
-    func windowDidResignKey(_ notification: Notification) { refresh?.cancel() }
-    func windowDidResize(_ notification: Notification) { layout() }
-    func windowWillClose(_ notification: Notification) {
-        refresh?.cancel()
-        view.virtualMachine = nil
-        onClose?()
-    }
-
-    private func layout() {
-        guard let bounds = window?.contentView?.bounds else { return }
-        guard let frame, let screen, screen.width > 0, screen.height > 0,
-              screen.width <= 8192, screen.height <= 8192, frame.width >= 120, frame.height >= 60,
-              CGRect(origin: .zero, size: screen).contains(frame) else {
-            view.frame = bounds
-            return
-        }
-        let scale = min(2, bounds.width / frame.width, bounds.height / frame.height)
-        view.frame = CGRect(x: bounds.midX - frame.midX * scale, y: bounds.midY - (screen.height - frame.midY) * scale,
-                            width: screen.width * scale, height: screen.height * scale)
     }
 }

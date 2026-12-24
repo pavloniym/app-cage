@@ -1,5 +1,5 @@
 // Each VM gets its own unprivileged process and a connected Unix datagram
-// socket on stdin. The two egress policies are compiled into separate binaries.
+// socket on stdin. Only the pinned VPN helper can open host TCP connections.
 package main
 
 import (

@@ -15,7 +15,7 @@ struct StorageView: View {
                     Spacer()
                     Text("Диск до \(profile.disk) ГиБ").foregroundStyle(.secondary)
                 }
-                Hint("Для настройки языка и установки программ откройте «Приложения». Профили VPN находятся в разделе «Сеть».")
+                Hint("Устанавливайте программы в гостевой macOS. Доступ к файлам Mac настраивается в разделе «Папки и окна».")
             } else {
                 if !manager.bases.isEmpty {
                     Text("Готовая база на этом томе").fontWeight(.medium)

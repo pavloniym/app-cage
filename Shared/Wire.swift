@@ -18,8 +18,14 @@ struct Writer: Codable, Identifiable {
     var id: String { pid + ":" + path }
 }
 
+struct GuestApp: Codable, Identifiable {
+    let path: String
+    let name: String
+    var id: String { path }
+}
+
 struct Request: Codable {
-    enum Action: String, Codable { case browse, download, archive, open, bounds, writers }
+    enum Action: String, Codable { case browse, download, archive, catalog, open, bounds, writers }
     let action: Action
     let path: String
 }
@@ -30,6 +36,7 @@ struct Response: Codable {
     var entries: [Entry]?
     var writers: [Writer]?
     var length: Int64?
+    var apps: [GuestApp]?
     var frame: CGRect?
     var screen: CGSize?
 }

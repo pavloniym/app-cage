@@ -1,11 +1,9 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct Detail: View {
     @Binding var profile: Profile
     @ObservedObject var manager: Manager
     @ObservedObject var bridge: Bridge
-    @State private var direct = false
     @State private var filter = ""
 
     var body: some View {
@@ -41,7 +39,7 @@ struct Detail: View {
                     VStack(alignment: .leading, spacing: 16) {
                         switch manager.page {
                         case .overview: overview
-                        case .applications: applications
+                        case .sharing: sharing
                         case .network: network
                         default: EmptyView()
                         }
@@ -49,10 +47,6 @@ struct Detail: View {
                 }.id(manager.page)
             }
         }
-        .alert("Запустить с прямым доступом?", isPresented: $direct) {
-            Button("Отмена", role: .cancel) {}
-            Button("Запустить напрямую") { manager.start(.desktop) }
-        } message: { Text("Рабочие приложения получат выход в интернет без защиты VPN.") }
     }
 
     private var header: some View {
@@ -65,7 +59,7 @@ struct Detail: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text(profile.name).font(.title.bold()).lineLimit(1)
                 HStack(spacing: 6) {
-                    Circle().fill(manager.networkFailed ? .orange : manager.running ? Color.accent : .secondary).frame(width: 7, height: 7)
+                    Circle().fill(manager.blocked ? .orange : manager.running ? Color.accent : .secondary).frame(width: 7, height: 7)
                     Text(manager.status).lineLimit(1)
                     if !manager.running { Text("·  \(profile.cores) CPU  ·  \(profile.ram) ГиБ RAM") }
                 }.font(.callout).foregroundStyle(.secondary)
@@ -79,13 +73,10 @@ struct Detail: View {
                 }
                 Button { manager.stop() } label: { Image(systemName: "power") }.help("Запросить выключение")
             } else {
-                Button {
-                    if profile.mode == .direct { direct = true }
-                    else { manager.start(.desktop) }
-                } label: { Label("Запустить", systemImage: "play.fill") }
+                Button { manager.start(.desktop) } label: { Label("Запустить", systemImage: "play.fill") }
                 .buttonStyle(.borderedProminent).controlSize(.large)
                 .disabled(manager.locked || !profile.installed(.desktop) ||
-                          (profile.mode == .protected && profile.vpn?.active == nil))
+                          (profile.mode == .protected && profile.vpn?.active?.pinned != true))
             }
         }.padding(.horizontal, 26).padding(.vertical, 22)
     }
@@ -133,81 +124,35 @@ struct Detail: View {
                     }.fixedSize()
                 }
             }
-            Hint("Язык и часовой пояс применит Install.command внутри рабочей macOS. Отключите автоматический выбор часового пояса в гостевой системе.")
+            Hint("Язык и часовой пояс можно применить через Install.command в разделе «Папки и окна» или задать внутри macOS.")
         }.disabled(manager.locked)
-        shares
     }
 
     private var route: String {
         switch profile.mode {
         case .offline: return "Сетевой адаптер отключён. Общие папки доступны только по вашему выбору."
-        case .direct: return "Прямой доступ к публичным IPv4 по TCP через сеть Mac. Без защиты VPN."
-        case .protected: return "Приложения  →  приватный канал  →  Linux с Xray  →  разрешённый VPN-сервер"
+        case .protected:
+            guard let active = profile.vpn?.active, active.pinned else { return "Для запуска выберите профиль VPN с сохранённым IPv4." }
+            return active.name + " · " + active.endpoint + " · При обрыве VPN сеть блокируется."
         }
     }
 
-    private var shares: some View {
-        Panel("Общие папки", "folder") {
-            Hint("Доступ выдаётся всем приложениям рабочей macOS. Изменения в режиме записи сразу затронут файлы на Mac.")
-            ForEach($profile.folders) { $folder in
-                HStack {
-                    Text(folder.url.path).lineLimit(1).truncationMode(.middle)
-                    Spacer()
-                    Toggle("Только чтение", isOn: $folder.readOnly)
-                    Button { let id = folder.id; profile.folders.removeAll { $0.id == id } } label: { Image(systemName: "minus.circle") }.buttonStyle(.plain)
-                }
-            }
-            Button("Добавить папку…") {
-                guard let url = chooseFolder() else { return }
-                do {
-                    var copy = profile
-                    copy.folders.append(try Folder(url))
-                    try manager.validate(copy)
-                    profile = copy
-                } catch { manager.error = error.localizedDescription }
-            }
-        }.disabled(manager.locked)
-    }
-
-    @ViewBuilder private var applications: some View {
-        Panel("Приложения рабочей системы", "square.grid.2x2") {
-            Hint("На установочный диск попадут только выбранные пакеты .app. Учётные записи, настройки и данные приложений с Mac не переносятся.")
-            ForEach(profile.applications, id: \.self) { file in
-                HStack(spacing: 12) {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: file.path)).resizable().frame(width: 36, height: 36)
-                    VStack(alignment: .leading) {
-                        Text(file.deletingPathExtension().lastPathComponent).fontWeight(.medium)
-                        Text(file == profile.applications.first ? "Основное" : file.lastPathComponent).font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if let vm = manager.machines[.desktop], bridge.connected {
-                        Button("Открыть в окне") { bridge.show(file, on: vm) }.disabled(bridge.busy)
-                    } else if !manager.locked {
-                        if file != profile.applications.first {
-                            Button("Сделать основным") { profile.applications = [file] + profile.applications.filter { $0 != file } }
-                        }
-                        Button { profile.applications.removeAll { $0 == file } } label: { Image(systemName: "minus.circle") }.buttonStyle(.plain)
-                    }
-                }
-            }
-            HStack {
-                Button("Добавить приложения…") {
-                    for app in chooseApps(multiple: true) where !profile.applications.contains(app) { profile.applications.append(app) }
-                }
-                Toggle("Открывать основное при входе", isOn: $profile.autostart).disabled(profile.applications.isEmpty)
-            }.disabled(manager.locked)
-            Hint("Удаление из списка не стирает установленную копию. Удалите её в Finder гостевой macOS.")
-        }
-        Panel("Окна и файлы", "macwindow.on.rectangle") {
+    @ViewBuilder private var sharing: some View {
+        SharedFolders(profile: $profile, manager: manager)
+        Panel("Отдельные окна и файлы гостевой macOS", "macwindow.on.rectangle") {
             Toggle("Включить гостевой компонент", isOn: $profile.integration).toggleStyle(.switch).disabled(manager.locked)
-            Hint("Включает просмотр файлов и отдельные окна с общей гостевой графикой. Компонент виден внутри VM. При выключенной опции канал связи не создаётся.")
+            Hint("По кнопке «Отдельное окно» App Cage получает список программ из запущенной macOS. Окно показывает часть общего экрана VM. Для меню и диалогов может понадобиться весь экран.")
             if manager.running {
                 Label(bridge.connected ? "Компонент подключён" : "Компонент не подключён",
                       systemImage: bridge.connected ? "checkmark.circle" : "circle.dotted")
+                if bridge.connected {
+                    Button("Отдельное окно…") { manager.choosingWindow = true }.disabled(bridge.busy)
+                }
                 if let message = bridge.message { Hint(message) }
             }
         }
-        Panel("Применение настроек", "opticaldisc") {
+        Panel("Установка и обновление компонента", "opticaldisc") {
+            Hint("Этот шаг нужен только для настройки компонента, языка или часового пояса.")
             Text("1. Запустите рабочую macOS с установочным диском без сети и общих папок.\n2. Внутри неё откройте Finder → Install → Install.command. Введите пароль гостевой учётной записи.\n3. Выключите гостевую систему. Для обычной работы нажмите «Запустить».")
                 .font(.callout).lineSpacing(5).fixedSize(horizontal: false, vertical: true)
             Button("Запустить с установочным диском") { manager.start(.provision) }
@@ -221,10 +166,12 @@ struct Detail: View {
                 ForEach(NetworkMode.allCases) { mode in Text(mode.title).tag(mode) }
             }.pickerStyle(.segmented).labelsHidden().disabled(manager.locked)
             Hint(route)
-            Hint("Для рабочей macOS доступны TCP по IPv4 и DNS через TCP к 1.1.1.1. IPv6, QUIC и прочий UDP закрыты. Сетевой режим меняется после выключения.")
+            if profile.mode == .protected {
+                Hint("Перед запуском и во время работы шлюз проверяет DNS через VPN. Доступны TCP по IPv4 и DNS. UDP, QUIC и IPv6 заблокированы.")
+            }
         }
         if profile.mode == .protected {
-            VPNView(profile: $profile).disabled(manager.locked)
+            VPNView(profile: $profile, manager: manager).disabled(manager.locked)
         }
     }
 
@@ -265,7 +212,8 @@ struct Detail: View {
             TableColumn("Результат") { item in
                 switch item.result {
                 case "connected": Text("Открыто").foregroundStyle(Color.accent)
-                case "resolved": Text("IPv4 получен").foregroundStyle(Color.accent)
+                case "online": Text("Проверен").foregroundStyle(Color.accent)
+                case "offline": Text("Блокировка").foregroundStyle(.orange)
                 case "blocked": Text("Запрещено").foregroundStyle(.orange)
                 default: Text("Не удалось").foregroundStyle(.orange)
                 }

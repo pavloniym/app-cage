@@ -18,13 +18,14 @@ app="dist/App Cage.app"
 bin="$PWD/$app/Contents/MacOS"
 resources="$PWD/$app/Contents/Resources"
 mkdir -p "$bin" "$resources" .build/AppIcon.iconset .build/router
+# Remove the obsolete unrestricted helper from incremental builds.
+rm -f "$bin/CageUplink"
 cp Resources/Info.plist "$app/Contents/Info.plist"
 swift Scripts/Icon.swift .build/AppIcon.iconset
 iconutil -c icns .build/AppIcon.iconset -o "$resources/AppIcon.icns"
 (
     cd Gateway
     export CGO_ENABLED=0
-    go build -mod=readonly -trimpath -tags direct -ldflags="-s -w" -o "$bin/CageUplink" .
     go build -mod=readonly -trimpath -tags restricted -ldflags="-s -w" -o "$bin/CageVPN" .
     go build -mod=readonly -trimpath -tags link -ldflags="-s -w" -o "$bin/CageLink" .
     GOOS=linux GOARCH=arm64 go build -mod=readonly -trimpath -ldflags="-s -w" -o ../.build/router/init ./router
@@ -41,7 +42,7 @@ python3 Scripts/Router.py "$resources"
 flags=(-swift-version 5 -parse-as-library -O -target arm64-apple-macos14.0)
 swiftc "${flags[@]}" Shared/*.swift Guest/*.swift -o "$bin/CageGuest"
 swiftc "${flags[@]}" Shared/*.swift Sources/*.swift -o "$bin/AppCage"
-for helper in CageGuest CageLink CageUplink CageVPN; do
+for helper in CageGuest CageLink CageVPN; do
     codesign --force --sign - --options runtime "$bin/$helper"
 done
 codesign --force --sign - --options runtime --entitlements Resources/AppCage.entitlements "$app"

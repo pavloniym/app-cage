@@ -38,6 +38,7 @@ struct Agent {
                     switch request.action {
                     case .browse: try wire.send(list(request.path))
                     case .writers: try wire.send(writableFiles())
+                    case .catalog: try wire.send(Response(apps: catalog()))
                     case .open, .bounds: try wire.send(window(request))
                     case .download, .archive: try transfer(request, wire, &started)
                     }
@@ -99,10 +100,31 @@ struct Agent {
         }
     }
 
+    private static let roots = ["/Applications", "/Applications/Utilities", "/System/Applications",
+                                "/System/Applications/Utilities", fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
+
+    private static func application(_ path: String) -> URL? {
+        let url = URL(fileURLWithPath: path)
+        guard roots.contains(url.deletingLastPathComponent().path), url.pathExtension.lowercased() == "app",
+              !url.lastPathComponent.hasPrefix("."), url.resolvingSymlinksInPath().standardizedFileURL.path == path,
+              let bundle = Bundle(url: url), bundle.executableURL != nil else { return nil }
+        return url
+    }
+
+    private static func catalog() -> [GuestApp] {
+        roots.flatMap { root -> [GuestApp] in
+            let files = (try? fm.contentsOfDirectory(at: URL(fileURLWithPath: root), includingPropertiesForKeys: nil,
+                                                    options: .skipsHiddenFiles)) ?? []
+            return files.compactMap { file in
+                guard let url = application(file.path) else { return nil }
+                return GuestApp(path: url.path, name: fm.displayName(atPath: url.path))
+            }
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
     static func window(_ request: Request) throws -> Response {
-        let name = request.path
-        guard name.hasSuffix(".app"), !name.contains("/"), !name.hasPrefix(".") else { throw Wire.Failure.invalid }
-        let path = "/Applications/" + name
+        guard let appURL = application(request.path) else { throw CocoaError(.fileNoSuchFile) }
+        let path = appURL.path
         if request.action == .open {
             let launcher = Process()
             launcher.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -116,11 +138,14 @@ struct Agent {
         for item in windows {
             guard item[kCGWindowLayer as String] as? Int == 0,
                   let pid = item[kCGWindowOwnerPID as String] as? Int32,
-                  let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path,
                   let bounds = item[kCGWindowBounds as String] as? NSDictionary,
                   let frame = CGRect(dictionaryRepresentation: bounds) else { continue }
             let rect = frame.intersection(screen)
-            if rect.width >= 120 && rect.height >= 60 { return Response(frame: rect, screen: screen.size) }
+            guard rect.width >= 120, rect.height >= 60 else { continue }
+            // Never substitute another application's front window.
+            guard let app = NSRunningApplication(processIdentifier: pid),
+                  app.bundleURL?.resolvingSymlinksInPath().path == path else { return Response() }
+            return Response(frame: rect, screen: screen.size)
         }
         return Response()
     }

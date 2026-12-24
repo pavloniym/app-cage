@@ -1,4 +1,4 @@
-//go:build (direct || restricted) && !link
+//go:build restricted && !link
 
 package main
 

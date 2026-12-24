@@ -1,6 +1,5 @@
 import SwiftUI
 import Virtualization
-import UniformTypeIdentifiers
 
 @main
 struct AppCage: App {
@@ -47,20 +46,19 @@ struct Tray: View {
     var body: some View {
         Text(manager.profile?.name ?? "App Cage")
         Text(manager.status)
-        if let latest = manager.lastExit { Text("Последний выход · \(latest)") }
+        if manager.running, manager.launch == .desktop, manager.profile?.mode == .protected,
+           let active = manager.profile?.vpn?.active { Text("Сервер · " + active.endpoint) }
         Divider()
         Button("Открыть App Cage") { show(nil) }
         ForEach(Role.allCases) { role in
             if manager.machines[role] != nil { Button(role.title) { show(role) } }
         }
-        if let vm = manager.machines[.desktop], let profile = manager.profile, bridge.connected {
+        if manager.running, bridge.connected {
             Divider()
-            ForEach(profile.applications, id: \.self) { app in
-                Button(app.deletingPathExtension().lastPathComponent) {
-                    NSApp.activate(ignoringOtherApps: true)
-                    bridge.show(app, on: vm)
-                }.disabled(bridge.busy)
-            }
+            Button("Открыть в отдельном окне…") {
+                show(nil)
+                manager.choosingWindow = true
+            }.disabled(bridge.busy)
             Button("Файлы гостевой системы") { manager.page = .files; show(nil) }
         }
         if manager.running {
@@ -117,7 +115,7 @@ struct Library: View {
     var body: some View {
         Group {
             if let role = manager.viewing, let vm = manager.machines[role] {
-                Console(vm: vm, role: role, manager: manager)
+                Console(vm: vm, role: role, manager: manager, bridge: manager.bridge)
             } else {
                 NavigationSplitView {
                     sidebar.navigationSplitViewColumnWidth(min: 205, ideal: 235, max: 285)
@@ -128,8 +126,8 @@ struct Library: View {
                     } else {
                         VStack(spacing: 18) {
                             Brand(size: 116)
-                            Text("Отдельный Mac для ваших приложений").font(.title.bold())
-                            Text("У каждого контейнера свои диски, учётная запись и правила доступа.\nВыберите приложения, папки и способ выхода в сеть.")
+                            Text("Изолированная macOS на вашем Mac").font(.title.bold())
+                            Text("У каждого контейнера свои диски, учётная запись и правила доступа.\nУстанавливайте программы прямо в гостевой macOS.")
                                 .foregroundStyle(.secondary).multilineTextAlignment(.center).lineSpacing(4)
                             Button("Создать контейнер") { manager.creating = true }
                                 .buttonStyle(.borderedProminent).controlSize(.large)
@@ -138,6 +136,7 @@ struct Library: View {
                 }
             }
         }
+        .sheet(isPresented: $manager.choosingWindow) { GuestLauncher(manager: manager, bridge: manager.bridge) }
         .sheet(isPresented: $manager.creating) { CreateProfile(manager: manager) }
         .alert("App Cage", isPresented: Binding(get: { manager.error != nil }, set: { if !$0 { manager.error = nil } })) {
             Button("Закрыть") { manager.error = nil }
@@ -182,7 +181,7 @@ struct Library: View {
                             }
                             .frame(minWidth: 106, maxWidth: .infinity, alignment: .leading)
                             if item.id == manager.selected && manager.running {
-                                Circle().fill(.mint).frame(width: 7, height: 7)
+                                Circle().fill(manager.blocked ? Color.orange : .mint).frame(width: 7, height: 7)
                             }
                         }.tag(item.id).padding(.vertical, 5)
                     }
@@ -273,14 +272,6 @@ func chooseFolder() -> URL? {
     return dialog.runModal() == .OK ? dialog.url?.resolvingSymlinksInPath() : nil
 }
 
-func chooseApps(multiple: Bool) -> [URL] {
-    let dialog = NSOpenPanel()
-    dialog.allowedContentTypes = [.applicationBundle]
-    dialog.allowsMultipleSelection = multiple
-    dialog.directoryURL = URL(fileURLWithPath: "/Applications")
-    return dialog.runModal() == .OK ? dialog.urls.map { $0.resolvingSymlinksInPath() } : []
-}
-
 struct MachineDisplay: NSViewRepresentable {
     let machine: VZVirtualMachine
     func makeNSView(context: Context) -> VZVirtualMachineView {
@@ -297,6 +288,7 @@ struct Console: View {
     let vm: VZVirtualMachine
     let role: Role
     @ObservedObject var manager: Manager
+    @ObservedObject var bridge: Bridge
     @State private var force = false
 
     var body: some View {
@@ -305,6 +297,10 @@ struct Console: View {
                 Button { manager.viewing = nil } label: { Label("Контейнер", systemImage: "chevron.left") }
                 Label(role.title, systemImage: role.icon).foregroundStyle(.secondary)
                 Spacer()
+                if bridge.connected {
+                    Button { manager.choosingWindow = true } label: { Label("Отдельное окно", systemImage: "macwindow") }
+                        .disabled(bridge.busy)
+                }
                 Text(manager.status).font(.callout).foregroundStyle(.secondary)
                 Menu {
                     Button("Запросить выключение") { manager.stop() }

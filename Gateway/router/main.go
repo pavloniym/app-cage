@@ -134,21 +134,19 @@ func main() {
 		halt("loopback")
 	}
 	configure(cfg.External, "192.168.237.2/24", true)
-	configure(cfg.Inside, "192.168.238.2/24", false)
 	if cfg.Domain != "" {
 		ip, ok := resolveServer(cfg.Domain)
 		if !ok {
 			halt("dns")
 		}
 		signal("RESOLVED " + ip.String())
-		// The host first tears down the resolver-only uplink and pins a new
-		// one to this IPv4 and the original port. No Xray process exists yet.
-		var pinned struct{ Config json.RawMessage }
-		if decoder.Decode(&pinned) != nil || len(pinned.Config) == 0 {
-			halt("config")
+		// Resolution is a separate, one-shot operation while editing a
+		// profile. The host tears down this VM without ever sending secrets.
+		for {
+			time.Sleep(time.Hour)
 		}
-		cfg.Config = pinned.Config
 	}
+	configure(cfg.Inside, "192.168.238.2/24", false)
 	if os.WriteFile("/run/xray.json", cfg.Config, 0400) != nil || os.Chown("/run/xray.json", 65534, 65534) != nil {
 		halt("config")
 	}

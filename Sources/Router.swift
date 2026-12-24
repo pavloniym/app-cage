@@ -15,9 +15,22 @@ final class Router: NSObject, @preconcurrency VZVirtualMachineDelegate {
     private var failure: String?
     var onFailure: (() -> Void)?
 
+    static func resolve(_ connection: VPNConnection, adapter: String) async throws -> String {
+        guard connection.needsDNS else { return connection.server }
+        let network = Network()
+        let router = Router()
+        defer { network.close(); router.close() }
+        try network.prepareGateway(connection, adapter: adapter)
+        try await router.start(connection: connection, network: network)
+        guard let ip = router.resolvedIP, VPNConnection.publicIPv4(ip) else {
+            throw CageError("Не удалось определить публичный IPv4 сервера.")
+        }
+        return ip
+    }
+
     func start(connection: VPNConnection, network: Network) async throws {
         let interfaces = network.interfaces(for: .gateway)
-        guard interfaces.count == 2,
+        guard interfaces.count == (connection.needsDNS ? 1 : 2),
               let kernel = Bundle.main.url(forResource: "Image", withExtension: nil, subdirectory: "Router"),
               let ramdisk = Bundle.main.url(forResource: "initrd", withExtension: "gz", subdirectory: "Router") else {
             throw CageError("Не хватает компонентов Linux-шлюза. Проверьте пакет App Cage.")
@@ -46,29 +59,22 @@ final class Router: NSObject, @preconcurrency VZVirtualMachineDelegate {
         }
         try await vm.start()
         var sent = false
-        var configured = false
         let deadline = ContinuousClock.now.advanced(by: .seconds(45))
-        while !ready {
+        while !ready && resolvedIP == nil {
             if let failure { throw CageError(failure) }
             guard ContinuousClock.now < deadline, self.vm === vm else {
-                throw CageError("Шлюз не ответил за 45 секунд. Рабочая VM не запущена.")
+                throw CageError("Шлюз не ответил за 45 секунд.")
             }
             if booted && !sent {
                 try input.fileHandleForWriting.write(contentsOf: connection.bootstrap())
                 sent = true
-                configured = !connection.needsDNS
-            }
-            if sent, !configured, let resolvedIP {
-                let destination = try connection.resolved(resolvedIP)
-                try await network.pinVPN(to: destination.endpoint)
-                guard self.vm === vm, failure == nil, !ready else { throw CageError(failure ?? "Запуск шлюза прерван.") }
-                network.onEvents?([Event(source: "Шлюз", kind: "DoH", target: "\(connection.server) → \(resolvedIP)", result: "resolved")])
-                try input.fileHandleForWriting.write(contentsOf: destination.packet)
-                configured = true
             }
             try await Task.sleep(for: .milliseconds(100))
         }
-        guard configured, failure == nil else { throw CageError(failure ?? "Ошибка загрузки шлюза.") }
+        let expected = connection.needsDNS ? (resolvedIP != nil && !ready) : (ready && resolvedIP == nil)
+        guard sent, failure == nil, expected else {
+            throw CageError(failure ?? "Ошибка загрузки шлюза.")
+        }
     }
 
     private func receive(_ data: Data) {
@@ -85,7 +91,7 @@ final class Router: NSObject, @preconcurrency VZVirtualMachineDelegate {
                 guard booted, resolvedIP == nil else { fail("Неожиданный ответ Linux-шлюза."); return }
                 resolvedIP = String(message.dropFirst("CAGE RESOLVED ".count))
             case "CAGE ERROR dns":
-                fail("Linux-шлюз не получил публичный IPv4 через DNS-over-HTTPS. Проверьте домен и доступ к 1.1.1.1:443 или укажите IPv4 вручную. Рабочая VM не запущена.")
+                fail("Linux-шлюз не получил публичный IPv4 через DNS-over-HTTPS. Проверьте домен и доступ к 1.1.1.1:443 или укажите IPv4 вручную.")
             case "CAGE ERROR xray", "CAGE ERROR listener", "CAGE ERROR config":
                 fail("Xray не открыл прокси. Проверьте настройки выбранного профиля VPN.")
             default:

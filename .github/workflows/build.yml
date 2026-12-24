@@ -1,0 +1,40 @@
+name: Build App Cage
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: Gateway/go.sum
+      - name: Verify gateway
+        working-directory: Gateway
+        run: |
+          go mod download
+          go mod verify
+          go vet -tags link .
+          go vet -tags restricted .
+          GOOS=linux GOARCH=arm64 go vet ./router
+      - name: Build and verify signed bundle
+        run: ./Scripts/package.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: App-Cage-arm64
+          path: |
+            dist/App-Cage-arm64.zip
+            dist/App-Cage-arm64.zip.sha256
+          if-no-files-found: error
+          compression-level: 0

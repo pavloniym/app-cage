@@ -1,4 +1,4 @@
-//go:build link && !direct && !restricted
+//go:build link && !restricted
 
 package main
 
@@ -35,27 +35,28 @@ func initPolicy() {
 	lan := segment{tcpip.AddrFrom4([4]byte{192, 168, 238, 1}), tcpip.AddrFrom4([4]byte{192, 168, 238, 2}), true}
 	privateStack = lan.start(os.Stdout)
 	proxy = tcpip.FullAddress{NIC: 1, Addr: lan.client, Port: uint16(port)}
+	go monitorTunnel()
 }
 
 // SOCKS5 CONNECT only, with numeric destinations. Even the DNS upstream
 // must use this function. No fallback if the router VM or its proxy goes away.
-func dial(target netip.AddrPort) (stream, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+func connectProxy(target netip.AddrPort, deadline time.Time) (*gonet.TCPConn, error) {
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	c, err := gonet.DialContextTCP(ctx, privateStack, proxy, ipv4.ProtocolNumber)
 	if err != nil {
 		return nil, err
 	}
-	if err := negotiate(c, target); err != nil {
+	if err := negotiate(c, target, deadline); err != nil {
 		_ = c.Close()
 		return nil, err
 	}
 	return c, nil
 }
 
-func negotiate(c *gonet.TCPConn, target netip.AddrPort) error {
+func negotiate(c *gonet.TCPConn, target netip.AddrPort, deadline time.Time) error {
 	failure := errors.New("SOCKS connection refused")
-	if err := c.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+	if err := c.SetDeadline(deadline); err != nil {
 		return err
 	}
 	if _, err := c.Write([]byte{5, 1, 0}); err != nil {

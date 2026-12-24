@@ -2,6 +2,7 @@ import SwiftUI
 
 struct VPNView: View {
     @Binding var profile: Profile
+    @ObservedObject var manager: Manager
     @State private var draft: VPNProfile?
     @State private var removing: VPNProfile?
     @State private var error: String?
@@ -24,6 +25,9 @@ struct VPNView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(item.name).fontWeight(.semibold)
                                 Text(item.transport + "    " + item.endpoint).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                if !item.pinned {
+                                    Text("Откройте «Изменить» и сохраните IPv4 сервера.").font(.caption).foregroundStyle(.orange)
+                                }
                             }
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain)
@@ -38,14 +42,25 @@ struct VPNView: View {
                     Label("Добавить профиль", systemImage: "plus")
                 }
                 Spacer()
-                if collection.active == nil {
-                    Label("Запуск заблокирован", systemImage: "lock").foregroundStyle(.secondary)
+                Button("Проверить VPN") { manager.checkVPN() }
+                    .disabled(collection.active?.pinned != true)
+            }
+            if let result = manager.vpnCheck { Hint(result) }
+            DisclosureGroup("Дополнительно") {
+                Picker("Сетевой интерфейс Mac", selection: $profile.adapter) {
+                    Text("Автоматически").tag("")
+                    ForEach(Array(Set(Network.adapters + [profile.adapter]).subtracting([""])).sorted(), id: \.self) { name in
+                        Text(name).tag(name)
+                    }
                 }
+                Hint("При выборе конкретного интерфейса соединение с VPN возможно только через него.")
             }
             if let error { Hint(error) }
         }
+        .onChange(of: profile.vpn) { _, _ in manager.vpnCheck = nil }
+        .onChange(of: profile.adapter) { _, _ in manager.vpnCheck = nil }
         .sheet(item: $draft) { item in
-            VPNEditor(original: item) { saved in
+            VPNEditor(original: item, adapter: profile.adapter) { saved in
                 var all = collection
                 if let index = all.profiles.firstIndex(where: { $0.id == saved.id }) { all.profiles[index] = saved }
                 else { all.profiles.append(saved); all.selected = saved.id }
@@ -68,33 +83,24 @@ struct VPNView: View {
                 } catch { self.error = error.localizedDescription }
             }
         } message: { item in Text(item.name) }
-
-        Panel("Linux-шлюз · Xray", "checkmark.shield") {
-            LabeledContent("Разрешённый выход", value: collection.active?.endpoint ?? "Нет")
-            Picker("Внешний интерфейс", selection: $profile.adapter) {
-                Text("Системный маршрут").tag("")
-                ForEach(Array(Set(Network.adapters + [profile.adapter]).subtracting([""])).sorted(), id: \.self) { name in
-                    Text(name).tag(name)
-                }
-            }
-            Hint("Для домена Linux сначала получает IPv4 через DNS-over-HTTPS. Затем шлюзу доступен только IP и порт VPN-сервера. При сбое прямой выход не включается.")
-            Hint("Если выбран конкретный адаптер, новые соединения при его недоступности блокируются. Внешний IP VPN этим параметром не проверяется.")
-        }
     }
 }
 
 private struct VPNEditor: View {
     let original: VPNProfile
+    let adapter: String
     let commit: (VPNProfile) -> Void
     @State private var name: String
     @State private var link = ""
     @State private var address = ""
     @State private var savedAddress: String?
     @State private var manual = false
+    @State private var saving = false
     @State private var error: String?
     @Environment(\.dismiss) private var dismiss
 
-    init(original: VPNProfile, commit: @escaping (VPNProfile) -> Void) {
+    init(original: VPNProfile, adapter: String, commit: @escaping (VPNProfile) -> Void) {
+        self.adapter = adapter
         self.original = original
         self.commit = commit
         _name = State(initialValue: original.name)
@@ -120,7 +126,7 @@ private struct VPNEditor: View {
                 }
                 GridRow {
                     Text("")
-                    Toggle("Указать IPv4 вручную", isOn: $manual)
+                    Toggle("Использовать заданный IPv4", isOn: $manual)
                 }
                 if manual {
                     GridRow {
@@ -129,17 +135,21 @@ private struct VPNEditor: View {
                     }
                 }
             }.textFieldStyle(.roundedBorder)
-            Hint(manual ? "Шлюз подключится к заданному IPv4 без DNS-запроса. Имя TLS берётся из ссылки." :
-                 "Если в ссылке указан домен, Linux-шлюз перед запуском VPN запросит его IPv4 у Cloudflare по HTTPS. DNS основного Mac не используется.")
+            Hint(manual ? "Имя TLS берётся из ссылки. Чтобы заново определить IPv4 по домену, снимите флажок и сохраните профиль." :
+                 "Если в ссылке домен, при сохранении отдельный Linux-шлюз один раз запросит IPv4 у Cloudflare по HTTPS вне VPN. При запуске контейнера используется только сохранённый IP.")
             Hint("Ссылка сохраняется в Связке ключей. Название, адрес и тип соединения видны в настройках контейнера.")
             if let error { Text(error).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 Spacer()
                 Button("Отмена") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Сохранить") { save() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                if saving { ProgressView().controlSize(.small) }
+                Button(saving ? "Сохранение…" : "Сохранить") {
+                    saving = true
+                    Task { await save(); saving = false }
+                }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                     .disabled((link.isEmpty && savedAddress == nil) || (manual && address.isEmpty))
             }
-        }.frame(width: 485).padding(26)
+        }.frame(width: 485).padding(26).disabled(saving).interactiveDismissDisabled(saving)
         .onAppear {
             guard !original.name.isEmpty else { return }
             do {
@@ -150,14 +160,19 @@ private struct VPNEditor: View {
         }
     }
 
-    private func save() {
+    @MainActor private func save() async {
         do {
             guard !name.contains("://") else { throw CageError("Вставьте ссылку в защищённое поле.") }
             let previous = link.isEmpty && !original.name.isEmpty ? try VPNSecret.read(original.id) : nil
             let pin = manual ? address.trimmingCharacters(in: .whitespacesAndNewlines) : ""
             guard !manual || !pin.isEmpty else { throw CageError("Введите IPv4 или выключите ручную настройку.") }
-            let secret = VPNSecret(link: previous?.link ?? link, address: pin)
-            let connection = try VPNConnection(secret: secret)
+            var secret = VPNSecret(link: previous?.link ?? link, address: pin)
+            var connection = try VPNConnection(secret: secret)
+            if connection.needsDNS {
+                let ip = try await Router.resolve(connection, adapter: adapter)
+                secret = VPNSecret(link: secret.link, address: ip)
+                connection = try VPNConnection(secret: secret)
+            }
             let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
             try secret.store(original.id)
             commit(VPNProfile(id: original.id, name: title.isEmpty ? connection.server : title,
