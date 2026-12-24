@@ -3,8 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export LC_ALL=C
 export MACOSX_DEPLOYMENT_TARGET=14.0
-if [[ "$(uname -m)" != arm64 ]]; then
-    echo 'Для сборки требуется Apple silicon.' >&2
+if [[ "$(uname -s)" != Darwin ]]; then
+    echo 'Для сборки требуется macOS.' >&2
     exit 1
 fi
 if [[ -x .build/toolchain/go/bin/go ]]; then
@@ -25,10 +25,10 @@ swift Scripts/Icon.swift .build/AppIcon.iconset
 iconutil -c icns .build/AppIcon.iconset -o "$resources/AppIcon.icns"
 (
     cd Gateway
-    export CGO_ENABLED=0
+    export CGO_ENABLED=0 GOARCH=arm64
     go build -mod=readonly -trimpath -tags restricted -ldflags="-s -w" -o "$bin/CageVPN" .
     go build -mod=readonly -trimpath -tags link -ldflags="-s -w" -o "$bin/CageLink" .
-    GOOS=linux GOARCH=arm64 go build -mod=readonly -trimpath -ldflags="-s -w" -o ../.build/router/init ./router
+    GOOS=linux go build -mod=readonly -trimpath -ldflags="-s -w" -o ../.build/router/init ./router
     go list -m -f '{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}' all |
     while read -r name version dir; do
         if [[ -f "$dir/LICENSE" ]]; then
@@ -42,6 +42,9 @@ python3 Scripts/Router.py "$resources"
 flags=(-swift-version 5 -parse-as-library -O -target arm64-apple-macos14.0)
 swiftc "${flags[@]}" Shared/*.swift Guest/*.swift -o "$bin/CageGuest"
 swiftc "${flags[@]}" Shared/*.swift Sources/*.swift -o "$bin/AppCage"
+for executable in AppCage CageGuest CageLink CageVPN; do
+    lipo "$bin/$executable" -verify_arch arm64
+done
 for helper in CageGuest CageLink CageVPN; do
     codesign --force --sign - --options runtime "$bin/$helper"
 done

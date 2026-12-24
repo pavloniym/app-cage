@@ -133,7 +133,7 @@ CageLink изначально блокирует гостевые соедине
 
 ## Сборка
 
-Нужны arm64 Mac, Xcode со Swift 6, Python 3.9+ и Go 1.26+. Скрипт использует Go из PATH или из `.build/toolchain/go`, если эта папка есть.
+Для сборки нужны macOS, Xcode со Swift 6, Python 3.9+ и Go 1.26+. Результат предназначен для Mac с Apple Silicon. Скрипт использует Go из PATH или из `.build/toolchain/go`, если эта папка есть.
 
 ```sh
 git clone https://github.com/pavloniym/app-cage.git
@@ -146,4 +146,4 @@ cd app-cage
 Скрипт собирает SwiftUI-приложение, гостевой компонент, два сетевых модуля и Linux PID 1. Сценарий `Scripts/Router.py` извлекает ядро, драйверы и сертификаты из [Alpine Linux 3.25.1 aarch64](https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/), добавляет [Xray-core v26.12.22](https://github.com/XTLS/Xray-core/releases/tag/v26.12.22) и собирает initramfs. Скачиваемые архивы проверяются по закреплённым SHA-256. Кэш сборки находится в `.build/router`. В конце скрипт подписывает пакет ad hoc и проверяет подпись. Сборка не открывает приложение и не загружает macOS.
 
 
-[GitHub Actions](../.github/workflows/build.yml) собирает ту же пару файлов на macOS arm64 после отправки изменений в `main` или ручного запуска. Артефакт **App-Cage-arm64** содержит ZIP и SHA-256. Публикация релиза выполняется отдельно.
+[GitHub Actions](../.github/workflows/build.yml) собирает ту же пару файлов после отправки изменений в `main` или ручного запуска. Если очередь macOS arm64 перегружена, при ручном запуске можно выбрать `macos-15-intel`. Swift и Go соберут бинарные файлы для arm64, а скрипт проверит их архитектуру перед подписанием. Артефакт **App-Cage-arm64** содержит ZIP и SHA-256. Публикация релиза выполняется отдельно.
