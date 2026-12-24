@@ -6,6 +6,7 @@ struct VPNView: View {
     @State private var draft: VPNProfile?
     @State private var removing: VPNProfile?
     @State private var error: String?
+    @State private var adapters: [String] = []
 
     private var collection: VPNCollection { profile.vpn ?? VPNCollection() }
 
@@ -50,10 +51,10 @@ struct VPNView: View {
             DisclosureGroup("Дополнительно") {
                 Picker("Сетевой интерфейс Mac", selection: $profile.adapter) {
                     Text("Автоматически").tag("")
-                    ForEach(Array(Set(Network.adapters + [profile.adapter]).subtracting([""])).sorted(), id: \.self) { name in
+                    ForEach(Array(Set(adapters + [profile.adapter]).subtracting([""])).sorted(), id: \.self) { name in
                         Text(name).tag(name)
                     }
-                }
+                }.onAppear { adapters = Network.adapters }
                 Hint("Автоматический выбор учитывает порядок сетевых служб macOS. При потере выбранного интерфейса выход блокируется.")
             }
             if let error { Hint(error) }

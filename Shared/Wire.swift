@@ -18,7 +18,7 @@ struct Writer: Codable, Identifiable {
     var id: String { pid + ":" + path }
 }
 
-struct GuestApp: Codable, Identifiable {
+struct GuestApp: Codable, Identifiable, Hashable {
     let path: String
     let name: String
     var id: String { path }

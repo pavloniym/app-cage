@@ -26,7 +26,7 @@ final class Network {
     private(set) var online = false
     var onState: ((Bool) -> Void)?
     var onFailure: (() -> Void)?
-    var onEvents: (([Event]) -> Void)?
+    var onEvents: (@Sendable ([Event]) -> Void)?
 
     static var adapters: [String] {
         var head: UnsafeMutablePointer<ifaddrs>?
@@ -166,6 +166,7 @@ final class Network {
         helper.standardError = pipe
         try helper.run()
         let input = pipe.fileHandleForReading
+        let record = onEvents
         DispatchQueue.global(qos: .utility).async { [weak self] in
             var buffer = Data()
             // Read a single pipe chunk per syscall. A short VPN state record
@@ -185,16 +186,17 @@ final class Network {
                     batch.append(Event(source: label, kind: kind, target: target, result: result))
                 }
                 if buffer.count > 65536 { buffer.removeAll() }
-                if !batch.isEmpty {
-                    DispatchQueue.main.async { [weak self, batch] in
+                // Never throttle the VPN gate together with diagnostic output.
+                if name == "CageLink", let state = batch.last(where: { $0.kind == "VPN" }) {
+                    let online = state.result == "online"
+                    DispatchQueue.main.async { [weak self] in
                         guard let self, self.processes.contains(where: { $0 === helper }) else { return }
-                        if name == "CageLink", let state = batch.last(where: { $0.kind == "VPN" }) {
-                            self.online = state.result == "online"
-                            self.onState?(self.online)
-                        }
-                        self.onEvents?(batch)
+                        guard self.online != online else { return }
+                        self.online = online
+                        self.onState?(online)
                     }
                 }
+                if !batch.isEmpty { record?(batch) }
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.processes.contains(where: { $0 === helper }) else { return }

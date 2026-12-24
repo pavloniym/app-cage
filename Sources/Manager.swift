@@ -18,24 +18,39 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
     private var canSave = true
     private var stateObserver: NSKeyValueObservation?
     private var shutdownWait: Task<Void, Never>?
+    private var storageTask: Task<Void, Never>?
+    private var storageCache = [UUID: StorageSnapshot]()
+    private var pendingSave: Task<Void, Never>?
     let bridge = Bridge()
-    @Published var profiles: [Profile] = [] { didSet { save() } }
+    @Published var profiles: [Profile] = [] {
+        didSet {
+            guard profiles != oldValue else { return }
+            // Only typing a name is debounced. Changes to permissions and VPN persist immediately.
+            if let index = profiles.firstIndex(where: { $0.id == selected }), profiles.count == oldValue.count,
+               profiles[index].name != oldValue[index].name {
+                var previous = oldValue
+                previous[index].name = profiles[index].name
+                if previous == profiles { scheduleSave(); return }
+            }
+            save()
+        }
+    }
     @Published var selected: UUID? {
         didSet {
             if selected != oldValue {
                 clearImage()
                 vpnCheck = nil
-                refreshStorage()
+                storage = selected.flatMap { storageCache[$0] }
+                refreshStorage(reuseRecent: true)
             }
         }
     }
-    @Published var bases = [SystemBase]()
-    @Published var usage: DiskUsage?
-    @Published var baseUsage: DiskUsage?
-    @Published var legacyUsage: DiskUsage?
+    @Published private(set) var storage: StorageSnapshot?
+    @Published private(set) var installed = false
+    @Published private(set) var sleepingIDs = Set<UUID>()
     @Published var page = Page.overview
     @Published var creating = false
-    @Published var choosingWindow = false
+    @Published var coherenceSheet: CoherenceSheet?
     @Published var confirmingPowerOff = false
     @Published private(set) var shutdownRequested = false
     @Published private(set) var sleepRestriction: String?
@@ -46,7 +61,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
     @Published var machines: [Role: VZVirtualMachine] = [:]
     @Published var viewing: Role?
     @Published var launch: Launch?
-    @Published var events: [Event] = []
+    @Published var journal = NetworkJournal()
     @Published var networkFailed = false
     @Published var tunnelOnline = false
     @Published var vpnCheck: String?
@@ -55,7 +70,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
     var running: Bool { !machines.isEmpty }
     var blocked: Bool { networkFailed || (running && launch == .desktop && profile?.mode == .protected && !tunnelOnline) }
     var locked: Bool { running || activity != nil }
-    var sleeping: Bool { !running && profile?.sleeping == true }
+    var sleeping: Bool { !running && selected.map(sleepingIDs.contains) == true }
     var settingsLocked: Bool { locked || sleeping }
     var desktop: VZVirtualMachine? { machines[.desktop] }
     var canPause: Bool { activity == nil && !shutdownRequested && !bridge.busy && desktop?.canPause == true }
@@ -94,10 +109,28 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
         return running ? "Без сети" : "Сеть отключена"
     }
 
-    func openCoherence() {
+    func openCoherence(editing: Bool = false) {
         viewing = nil
-        if canOpenWindows { choosingWindow = true }
-        else { page = .sharing }
+        guard canOpenWindows, let profile else { page = .sharing; return }
+        coherenceSheet = editing || profile.selectedApps.isEmpty ? .choose : .launch
+    }
+
+    func selectCoherenceApps(_ apps: [GuestApp], for id: UUID) {
+        guard id == selected, let index = profiles.firstIndex(where: { $0.id == id }) else { return }
+        let current = profiles[index].selectedApps
+        let known = Set(current + (canOpenWindows ? bridge.catalog ?? [] : []))
+        var seen = Set<String>()
+        let selection = apps.filter { known.contains($0) && seen.insert($0.path).inserted }
+        guard current != selection else { return }
+        profiles[index].coherenceApps = selection
+        if running { bridge.select(selection) }
+    }
+
+    func launchCoherence(_ app: GuestApp) {
+        guard canOpenWindows, !bridge.busy, let desktop, let profile, profile.selectedApps.contains(app) else { return }
+        coherenceSheet = nil
+        viewing = nil
+        bridge.show(app, on: desktop, container: profile.name)
     }
 
     override init() {
@@ -106,8 +139,9 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
             try fm.createDirectory(at: Profile.library, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             if fm.fileExists(atPath: catalog.path) {
                 profiles = try JSONDecoder().decode([Profile].self, from: Data(contentsOf: catalog))
+                sleepingIDs = Set(profiles.filter(\.sleeping).map(\.id))
                 selected = profiles.first?.id
-                if selected != nil && usage == nil { refreshStorage() }
+                if selected != nil && storageTask == nil { refreshStorage() }
             }
         } catch {
             canSave = false
@@ -115,7 +149,17 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
         }
     }
 
+    private func scheduleSave() {
+        pendingSave?.cancel()
+        pendingSave = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            if !Task.isCancelled { self?.save() }
+        }
+    }
+
     private func save() {
+        pendingSave?.cancel()
+        pendingSave = nil
         guard canSave else { return }
         do { try JSONEncoder().encode(profiles).write(to: catalog, options: .atomic) }
         catch { self.error = error.localizedDescription }
@@ -127,7 +171,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
             try fm.createDirectory(at: profile.location, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try Self.requireCloning(profile.location)
             try fm.createDirectory(at: profile.root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            events = []
+            journal = NetworkJournal()
             profiles.append(profile)
             selected = profile.id
             page = .overview
@@ -142,8 +186,10 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
                 do { try VPNSecret.remove(item.id) }
                 catch { self.error = "Осталась запись VPN в Связке ключей. " + error.localizedDescription }
             }
-            events = []
+            journal = NetworkJournal()
             profiles.removeAll { $0.id == profile.id }
+            storageCache[profile.id] = nil
+            sleepingIDs.remove(profile.id)
             selected = profiles.first?.id
         } catch { self.error = error.localizedDescription }
     }
@@ -163,22 +209,27 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
         }
     }
 
-    func refreshStorage() {
-        guard let profile else {
-            bases = []
-            usage = nil
-            baseUsage = nil
-            legacyUsage = nil
-            return
+    func refreshStorage(reuseRecent: Bool = false) {
+        storageTask?.cancel()
+        storageTask = nil
+        guard let profile else { installed = false; storage = nil; return }
+        let present = profile.installed(.desktop)
+        if installed != present { installed = present }
+        if profile.sleeping != sleepingIDs.contains(profile.id) {
+            if profile.sleeping { sleepingIDs.insert(profile.id) }
+            else { sleepingIDs.remove(profile.id) }
         }
-        let desktop = profile.directory(.desktop)
-        usage = DiskUsage.measure(profile.root)
-        bases = SystemBase.discover(profile)
-        baseUsage = nil
-        if let source = try? MachineInfo.read(desktop).baseID, let base = bases.first(where: { $0.id == source }) {
-            baseUsage = DiskUsage.measure(base.directory)
+        if reuseRecent, let storage, (storage.info != nil) == present,
+           Date().timeIntervalSince(storage.measuredAt) < 60 { return }
+        storageTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let scan = Task.detached(priority: .utility) { StorageSnapshot(profile) }
+            let report = await withTaskCancellationHandler(operation: { await scan.value }, onCancel: { scan.cancel() })
+            guard !Task.isCancelled, let self, self.selected == profile.id else { return }
+            self.storageCache[profile.id] = report
+            self.storage = report
+            self.storageTask = nil
         }
-        legacyUsage = profile.installed(.gateway) ? DiskUsage.measure(profile.directory(.gateway)) : nil
     }
 
     // Only delete files downloaded by this process. Never infer ownership from
@@ -205,7 +256,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
         Task {
             do {
                 let image = try await VZMacOSRestoreImage.latestSupported
-                if bases.contains(where: { $0.build == image.buildVersion }) {
+                if storage?.bases.contains(where: { $0.build == image.buildVersion }) == true {
                     finishActivity()
                     error = "Эта сборка macOS уже доступна. Выберите её в списке баз."
                     return
@@ -249,19 +300,18 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
     private func finishActivity() {
         activity = nil
         progress = nil
-        refreshStorage()
     }
 
     func install(base: SystemBase? = nil) {
         guard !settingsLocked, let profile, !profile.installed(.desktop) else { return }
         activity = "Подготовка диска…"
         Task {
-            defer { finishActivity() }
+            defer { finishActivity(); refreshStorage() }
             do {
                 try Self.requireCloning(profile.location)
                 guard VZVirtualMachine.isSupported else { throw CageError("Виртуализация недоступна на этом Mac.") }
                 if let base {
-                    try base.provision(profile)
+                    try await Task.detached(priority: .userInitiated) { try base.provision(profile) }.value
                 } else if let ipsw {
                     let image = try await VZMacOSRestoreImage.image(from: ipsw)
                     activity = "Установка чистой базы macOS…"
@@ -274,15 +324,12 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
 
     private func startVPN(_ profile: Profile, mac: String) async throws -> Network {
         guard let active = profile.vpn?.active else { throw CageError("Выберите профиль VPN.") }
-        let vpn = try VPNConnection(profile: active)
+        let vpn = try await Task.detached(priority: .userInitiated) { try VPNConnection(profile: active) }.value
         let network = Network()
         self.network = network
         network.onFailure = { [weak self] in self?.disconnect() }
         network.onState = { [weak self] online in self?.tunnelOnline = online }
-        network.onEvents = { [weak self] batch in
-            guard let self else { return }
-            self.events = Array((self.events + batch).suffix(1000))
-        }
+        network.onEvents = { [journal] batch in journal.append(batch) }
         try network.prepareGateway(vpn, adapter: profile.adapter)
         activity = "Запуск VPN-шлюза…"
         let router = Router()
@@ -297,7 +344,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
 
     func checkVPN() {
         guard !settingsLocked, let profile, profile.mode == .protected else { return }
-        events = []
+        journal = NetworkJournal()
         vpnCheck = nil
         activity = "Проверка профиля…"
         Task {
@@ -319,19 +366,23 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
         activity = "Подготовка системы…"
         networkFailed = false
         tunnelOnline = false
-        events = []
+        journal = NetworkJournal()
         Task {
             defer { finishActivity() }
             do {
                 let directory = profile.directory(.desktop)
-                let info = try MachineInfo.read(directory)
+                let locations = protectedLocations
+                let (info, shares) = try await Task.detached(priority: .userInitiated) {
+                    let info = try MachineInfo.read(directory)
+                    let shares = action == .desktop ? try profile.shares(protecting: locations) : [:]
+                    return (info, shares)
+                }.value
                 var interfaces = [VZNetworkDeviceConfiguration]()
                 if action == .desktop && profile.mode == .protected {
                     let network = try await startVPN(profile, mac: info.mac)
                     interfaces = network.interfaces(for: .desktop)
                     guard interfaces.count == 1 else { throw CageError("Отсутствует VPN-канал.") }
                 }
-                let shares = action == .desktop ? try profile.shares(protecting: protectedLocations) : [:]
                 var media: URL?
                 if action != .desktop {
                     activity = "Создание установочного диска…"
@@ -375,7 +426,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
                     try await vm.start()
                 }
                 guard machines[.desktop] === vm else { throw CageError("Запуск прерван.") }
-                bridge.attach(vm)
+                bridge.attach(vm, apps: profile.selectedApps)
                 viewing = .desktop
             } catch {
                 network?.close()
@@ -396,7 +447,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
             defer { activity = nil }
             do {
                 try await vm.pause()
-                if desktop === vm { bridge.detach(); choosingWindow = false }
+                if desktop === vm { bridge.detach(); coherenceSheet = nil }
             } catch { self.error = error.localizedDescription }
         }
     }
@@ -409,7 +460,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
             do {
                 if profile.sleeping { try fm.removeItem(at: profile.sleepFile) }
                 try await vm.resume()
-                if desktop === vm { bridge.attach(vm) }
+                if desktop === vm { bridge.attach(vm, apps: profile.selectedApps) }
             } catch { self.error = error.localizedDescription }
         }
     }
@@ -424,7 +475,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
                 if vm.canPause { try await vm.pause() }
                 guard desktop === vm, vm.state == .paused else { throw CageError("Машина не на паузе.") }
                 bridge.detach()
-                choosingWindow = false
+                coherenceSheet = nil
                 try await vm.saveMachineStateTo(url: tmp)
                 try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
                 guard desktop === vm, vm.canStop else { throw CageError("Не удалось завершить сеанс.") }
@@ -484,6 +535,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
     }
 
     private func cleanup() {
+        let hadMachine = launch != nil
         stateObserver = nil
         shutdownWait?.cancel()
         shutdownWait = nil
@@ -495,20 +547,19 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
         router?.close()
         router = nil
         bridge.detach()
-        choosingWindow = false
+        coherenceSheet = nil
         launch = nil
         viewing = nil
         networkFailed = false
         tunnelOnline = false
         if let scratch { try? fm.removeItem(at: scratch) }
         scratch = nil
-        refreshStorage()
+        if hadMachine { refreshStorage() }
     }
 
     private func ended(_ vm: VZVirtualMachine) {
         guard let role = machines.first(where: { $0.value === vm })?.key else { return }
         machines[role] = nil
-        if role == .desktop { bridge.detach() }
         if viewing == role { viewing = machines.keys.first }
         if !running { cleanup() }
     }
@@ -529,6 +580,7 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
             showMain()
             return .terminateCancel
         }
+        if pendingSave != nil { save() }
         clearImage()
         return .terminateNow
     }

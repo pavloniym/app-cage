@@ -55,12 +55,20 @@ struct Tray: View {
         ForEach(Role.allCases) { role in
             if manager.machines[role] != nil { Button(role.title) { show(role) } }
         }
-        if manager.profile != nil {
+        if let profile = manager.profile {
             Divider()
-            Button(manager.canOpenWindows ? "Coherence · открыть программу…" : "Настроить Coherence…") {
-                show(nil)
-                manager.openCoherence()
-            }.disabled(bridge.busy)
+            if manager.canOpenWindows && !profile.selectedApps.isEmpty {
+                Menu("Coherence") {
+                    ForEach(profile.selectedApps) { app in
+                        Button(app.name) { manager.launchCoherence(app) }
+                    }
+                    Divider()
+                    Button("Изменить выбор…") { show(nil); manager.openCoherence(editing: true) }
+                }.disabled(bridge.busy)
+            } else {
+                Button("Настроить Coherence…") { show(nil); manager.openCoherence(editing: true) }
+                    .disabled(bridge.busy)
+            }
             Button("Файлы гостевой системы") { manager.page = .files; show(nil) }
         }
         if manager.running {
@@ -147,7 +155,9 @@ struct Library: View {
                     .padding(.horizontal, 16).padding(.vertical, 4)
             }
         }
-        .sheet(isPresented: $manager.choosingWindow) { GuestLauncher(manager: manager, bridge: manager.bridge) }
+        .sheet(item: $manager.coherenceSheet) { mode in
+            GuestLauncher(manager: manager, bridge: manager.bridge, mode: mode)
+        }
         .sheet(isPresented: $manager.creating) { CreateProfile(manager: manager) }
         .alert("App Cage", isPresented: Binding(get: { manager.error != nil }, set: { if !$0 { manager.error = nil } })) {
             Button("Закрыть") { manager.error = nil }
@@ -192,7 +202,7 @@ struct Library: View {
                 guard !manager.locked, let id else { return }
                 manager.selected = id
                 manager.page = .overview
-                manager.events = []
+                manager.journal = NetworkJournal()
             })) {
                 Section("Контейнеры") {
                     ForEach(manager.profiles) { item in
@@ -200,7 +210,7 @@ struct Library: View {
                             Image(systemName: item.mode.icon).font(.title3).frame(width: 24)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(item.name).lineLimit(1).font(.body.weight(.medium))
-                                let state = item.id == manager.selected ? manager.power : (item.sleeping ? .sleeping : .off)
+                                let state = item.id == manager.selected ? manager.power : (manager.sleepingIDs.contains(item.id) ? .sleeping : .off)
                                 PowerBadge(state: state).font(.caption)
                             }
                             .frame(minWidth: 106, maxWidth: .infinity, alignment: .leading)
@@ -212,7 +222,7 @@ struct Library: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Label(manager.running ? manager.networkStatus : profile.mode.title, systemImage: profile.mode.icon)
                         .font(.caption.weight(.medium)).lineLimit(2)
-                    if let bytes = try? profile.location.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity {
+                    if let bytes = manager.storage?.available {
                         Text("Свободно \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))")
                             .font(.caption).foregroundStyle(.secondary)
                     }
@@ -302,7 +312,9 @@ struct MachineDisplay: NSViewRepresentable {
         DispatchQueue.main.async { view.window?.makeFirstResponder(view) }
         return view
     }
-    func updateNSView(_ nsView: VZVirtualMachineView, context: Context) { nsView.virtualMachine = machine }
+    func updateNSView(_ nsView: VZVirtualMachineView, context: Context) {
+        if nsView.virtualMachine !== machine { nsView.virtualMachine = machine }
+    }
 }
 
 struct Console: View {

@@ -46,7 +46,7 @@ struct GuestFiles: View {
     }
 
     @ViewBuilder private var writers: some View {
-        Table(bridge.writers.filter { filter.isEmpty || $0.command.localizedCaseInsensitiveContains(filter) ||
+        Table(filter.isEmpty ? bridge.writers : bridge.writers.filter { $0.command.localizedCaseInsensitiveContains(filter) ||
             $0.path.localizedCaseInsensitiveContains(filter) }) {
             TableColumn("Процесс", value: \.command).width(130)
             TableColumn("PID", value: \.pid).width(58)
@@ -70,7 +70,7 @@ struct GuestFiles: View {
             Text(bridge.path).font(.body.monospaced()).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
             Spacer()
         }.disabled(bridge.busy)
-        Table(bridge.entries.filter { filter.isEmpty || $0.name.localizedCaseInsensitiveContains(filter) }) {
+        Table(filter.isEmpty ? bridge.entries : bridge.entries.filter { $0.name.localizedCaseInsensitiveContains(filter) }) {
             TableColumn("Имя") { file in
                 Button {
                     if file.folder { filter = ""; bridge.browse(file.path) }

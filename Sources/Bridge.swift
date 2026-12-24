@@ -9,8 +9,6 @@ private final class Channel: @unchecked Sendable {
     init(_ connection: VZVirtioSocketConnection) {
         self.connection = connection
         wire = Wire(connection.fileDescriptor)
-        var timeout = timeval(tv_sec: 300, tv_usec: 0)
-        setsockopt(wire.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
     }
 
     func close() { shutdown(wire.fd, SHUT_RDWR) }
@@ -19,6 +17,11 @@ private final class Channel: @unchecked Sendable {
         try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
                 do {
+                    // Bound interactive requests independently of long transfers and ZIP preparation.
+                    var timeout = timeval(tv_sec: destination == nil ? 12 : 300, tv_usec: 0)
+                    for option in [SO_RCVTIMEO, SO_SNDTIMEO] {
+                        setsockopt(wire.fd, SOL_SOCKET, option, &timeout, socklen_t(MemoryLayout<timeval>.size))
+                    }
                     try wire.send(request)
                     let reply: Response = try wire.receive()
                     if let length = reply.length {
@@ -61,6 +64,8 @@ final class Bridge: NSObject, ObservableObject, @preconcurrency VZVirtioSocketLi
     private var device: VZVirtioSocketDevice?
     private var channel: Channel?
     private var windows: [String: AppWindow] = [:]
+    private var allowed = Set<String>()
+    private(set) var catalog: [GuestApp]?
     @Published var connected = false
     @Published var busy = false
     @Published var path = ""
@@ -68,8 +73,9 @@ final class Bridge: NSObject, ObservableObject, @preconcurrency VZVirtioSocketLi
     @Published var entries: [Entry] = []
     @Published var message: String?
 
-    func attach(_ vm: VZVirtualMachine) {
+    func attach(_ vm: VZVirtualMachine, apps: [GuestApp]) {
         guard let device = vm.socketDevices.first as? VZVirtioSocketDevice else { return }
+        select(apps)
         self.device = device
         listener.delegate = self
         device.setSocketListener(listener, forPort: servicePort)
@@ -86,12 +92,14 @@ final class Bridge: NSObject, ObservableObject, @preconcurrency VZVirtioSocketLi
     func detach() {
         device?.removeSocketListener(forPort: servicePort)
         device = nil
+        allowed.removeAll()
         reset()
     }
 
     private func reset() {
         channel?.close()
         channel = nil
+        catalog = nil
         connected = false
         busy = false
         path = ""
@@ -104,6 +112,9 @@ final class Bridge: NSObject, ObservableObject, @preconcurrency VZVirtioSocketLi
     }
 
     func request(_ action: Request.Action, _ path: String, savingTo url: URL? = nil) async throws -> Response {
+        if action == .open || action == .bounds {
+            guard allowed.contains(path) else { throw CageError("Программа не выбрана для Coherence.") }
+        }
         guard let channel else { throw Wire.Failure.closed }
         let reply: Response
         do {
@@ -157,8 +168,32 @@ final class Bridge: NSObject, ObservableObject, @preconcurrency VZVirtioSocketLi
         }
     }
 
+    func applications(refresh: Bool) async throws -> [GuestApp] {
+        guard connected else { throw Wire.Failure.closed }
+        if !refresh, let catalog { return catalog }
+        guard !busy else { throw CageError("Дождитесь завершения операции с файлами.") }
+        busy = true
+        let current = channel
+        defer { if channel === current { busy = false } }
+        guard let apps = try await request(.catalog, "").apps else { throw Wire.Failure.invalid }
+        var seen = Set<String>()
+        let list = apps.filter {
+            !$0.name.isEmpty && $0.name.utf8.count <= 1024 && $0.path.utf8.count <= 4096 &&
+            $0.path.hasPrefix("/") && $0.path.lowercased().hasSuffix(".app") && seen.insert($0.path).inserted
+        }
+        catalog = list
+        return list
+    }
+
+    func select(_ apps: [GuestApp]) {
+        allowed = Set(apps.map(\.path))
+        for path in Set(windows.keys).subtracting(allowed) {
+            windows.removeValue(forKey: path)?.close()
+        }
+    }
+
     func show(_ app: GuestApp, on vm: VZVirtualMachine, container: String) {
-        guard connected, vm.state == .running else { return }
+        guard connected, !busy, allowed.contains(app.path), vm.state == .running else { return }
         NSApp.activate(ignoringOtherApps: true)
         if let existing = windows[app.path] { existing.window?.makeKeyAndOrderFront(nil); return }
         let controller = AppWindow(app: app, container: container, vm: vm, bridge: self)

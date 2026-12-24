@@ -1,54 +1,121 @@
 import SwiftUI
 import Virtualization
 
+enum CoherenceSheet: Int, Identifiable {
+    case launch, choose
+    var id: Int { rawValue }
+}
+
 struct GuestLauncher: View {
     @ObservedObject var manager: Manager
     @ObservedObject var bridge: Bridge
+    let mode: CoherenceSheet
     @Environment(\.dismiss) private var dismiss
-    @State private var apps: [GuestApp]?
+    @State private var editing = false
+    @State private var catalog: [GuestApp]?
+    @State private var selection = Set<String>()
     @State private var search = ""
     @State private var error: String?
+    @State private var revision = 0
+
+    private var choosing: Bool { mode == .choose || editing }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label(manager.profile?.name ?? "App Cage", systemImage: "cube.fill").font(.title2.bold())
-            TextField("Найти программу внутри контейнера", text: $search).textFieldStyle(.roundedBorder)
-            if let error {
-                Hint(error)
-                Spacer()
-            } else if let apps {
-                List(apps.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }) { item in
-                    Button {
-                        guard let vm = manager.machines[.desktop], let profile = manager.profile else { return }
-                        dismiss()
-                        manager.viewing = nil
-                        bridge.show(item, on: vm, container: profile.name)
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading) {
-                                Text(item.name).fontWeight(.medium)
-                                Text(item.path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                            }
-                            Spacer()
-                            Image(systemName: "macwindow.badge.plus")
-                        }.contentShape(Rectangle()).padding(.vertical, 4)
-                    }.buttonStyle(.plain)
-                }.disabled(!bridge.connected)
-            } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
             HStack {
-                Hint("Откроется область экрана гостевой macOS. Для работы с меню и диалогами вернитесь к полному экрану.")
+                Label(choosing ? "Программы Coherence" : "Coherence", systemImage: "macwindow.on.rectangle")
+                    .font(.title2.bold())
+                Spacer()
+                Text(manager.profile?.name ?? "").foregroundStyle(.secondary).lineLimit(1)
+            }
+            if !manager.canOpenWindows {
+                ContentUnavailableView("Нет связи с гостевой macOS", systemImage: "desktopcomputer",
+                                       description: Text("Запустите машину и войдите в учётную запись с гостевым компонентом."))
                 Button("Закрыть") { dismiss() }.keyboardShortcut(.cancelAction)
+            } else if let profile = manager.profile {
+                if choosing {
+                    picker(profile)
+                        .task(id: revision) {
+                            do {
+                                let result = try await bridge.applications(refresh: revision > 0)
+                                guard !Task.isCancelled else { return }
+                                catalog = result
+                                error = nil
+                            } catch {
+                                if !Task.isCancelled { self.error = error.localizedDescription }
+                            }
+                        }
+                } else {
+                    Hint("В отдельных окнах откроются только выбранные программы этого контейнера.")
+                    List(profile.selectedApps) { app in
+                        Button { manager.launchCoherence(app) } label: {
+                            HStack {
+                                row(app)
+                                Spacer()
+                                Image(systemName: "macwindow.badge.plus")
+                            }.contentShape(Rectangle()).padding(.vertical, 4)
+                        }.buttonStyle(.plain)
+                    }.disabled(bridge.busy)
+                    HStack {
+                        Button("Изменить выбор…") { editing = true }
+                        Spacer()
+                        Button("Закрыть") { dismiss() }.keyboardShortcut(.cancelAction)
+                    }
+                }
             }
-        }.frame(width: 460, height: 480).padding(24)
-        .task {
-            do {
-                let response = try await bridge.request(.catalog, "")
-                guard let list = response.apps else { throw Wire.Failure.invalid }
-                apps = list
-                if list.isEmpty { error = "Не найдены программы в каталогах Applications гостевой macOS." }
-            } catch {
-                self.error = "Не удалось получить список программ. Обновите гостевой компонент с диска Install и войдите в macOS."
+        }
+        .frame(width: 490, height: 460).padding(24)
+        .onAppear { selection = Set(manager.profile?.selectedApps.map(\.path) ?? []) }
+    }
+
+    @ViewBuilder private func picker(_ profile: Profile) -> some View {
+        let installed = Set((catalog ?? []).map(\.path))
+        let missing = profile.selectedApps.filter { !installed.contains($0.path) }
+        let apps = (catalog ?? []) + missing
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rows = query.isEmpty ? apps : apps.filter { $0.name.localizedCaseInsensitiveContains(query) }
+        Hint("Отметьте программы из гостевой macOS. В меню Coherence будут только они. Выбор сохраняется для этого контейнера.")
+        HStack {
+            TextField("Поиск по названию", text: $search).textFieldStyle(.roundedBorder)
+            Button { revision += 1 } label: { Image(systemName: "arrow.clockwise") }
+                .help("Обновить список из гостевой macOS").disabled(bridge.busy)
+        }
+        if let error { Hint(error) }
+        if catalog == nil {
+            if error == nil { ProgressView("Получение программ…").frame(maxWidth: .infinity, maxHeight: .infinity) }
+            else { Spacer() }
+        } else if rows.isEmpty {
+            ContentUnavailableView(query.isEmpty ? "Программы не найдены" : "Нет совпадений", systemImage: "magnifyingglass")
+        } else {
+            List(rows) { app in
+                Toggle(isOn: Binding(get: { selection.contains(app.path) }, set: { enabled in
+                    if enabled { selection.insert(app.path) } else { selection.remove(app.path) }
+                })) {
+                    HStack {
+                        row(app)
+                        if !installed.contains(app.path) { Text("Не найдена").font(.caption).foregroundStyle(.orange) }
+                    }
+                }.toggleStyle(.checkbox).padding(.vertical, 3)
             }
+        }
+        HStack {
+            Text("Выбрано \(selection.count)").foregroundStyle(.secondary)
+            Button("Снять все") { selection.removeAll() }.disabled(selection.isEmpty)
+            Spacer()
+            Button("Отмена") { dismiss() }.keyboardShortcut(.cancelAction)
+            Button("Сохранить") {
+                manager.selectCoherenceApps(apps.filter { selection.contains($0.path) }, for: profile.id)
+                manager.page = .sharing
+                dismiss()
+            }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                .disabled(catalog == nil || bridge.busy)
+        }
+    }
+
+    private func row(_ app: GuestApp) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(app.name).fontWeight(.medium).lineLimit(1)
+            Text(app.path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
         }
     }
 }
@@ -111,11 +178,13 @@ final class AppWindow: NSWindowController, NSWindowDelegate {
                     do {
                         let result = try await bridge.request(activate ? .open : .bounds, self.app.path)
                         guard !Task.isCancelled else { return }
+                        if activate || self.frame != result.frame || self.screen != result.screen {
+                            self.frame = result.frame
+                            self.screen = result.screen
+                            self.hint.stringValue = "Окно не на переднем плане. Проверьте экран контейнера."
+                            self.layout()
+                        }
                         activate = false
-                        self.frame = result.frame
-                        self.screen = result.screen
-                        self.hint.stringValue = "Окно не на переднем плане. Проверьте экран контейнера."
-                        self.layout()
                     } catch {
                         guard !Task.isCancelled else { return }
                         self.clip.isHidden = true

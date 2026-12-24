@@ -111,6 +111,9 @@ struct Profile: Codable, Identifiable, Equatable {
     var vpn: VPNCollection?
     var adapter = ""
     var integration = false
+    // Older profiles have no selection. Never implicitly publish the guest catalog.
+    var coherenceApps: [GuestApp]?
+    var selectedApps: [GuestApp] { coherenceApps ?? [] }
     var folders: [Folder] = []
 
     var root: URL { location.appendingPathComponent(id.uuidString, isDirectory: true) }

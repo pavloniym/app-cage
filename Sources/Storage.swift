@@ -92,12 +92,13 @@ struct DiskUsage {
         }
     }
 
-    static func measure(_ directory: URL) -> DiskUsage? {
+    static func measure(_ directory: URL, includeExclusive: Bool = true) -> DiskUsage? {
         var failed = false
         guard let items = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil,
                                                          errorHandler: { _, _ in failed = true; return false }) else { return nil }
-        var result = DiskUsage()
+        var result = DiskUsage(exclusive: includeExclusive ? 0 : nil)
         for case let url as URL in items {
+            if Task.isCancelled { return nil }
             var info = stat()
             guard lstat(url.path, &info) == 0 else { return nil }
             guard info.st_mode & S_IFMT == S_IFREG else { continue }
@@ -107,5 +108,29 @@ struct DiskUsage {
             } else { result.exclusive = nil }
         }
         return failed ? nil : result
+    }
+}
+
+// APFS private-size accounting can be expensive on a large, fragmented clone.
+// Collect a consistent display snapshot away from the SwiftUI render path.
+struct StorageSnapshot {
+    let measuredAt = Date()
+    let info: MachineInfo?
+    let bases: [SystemBase]
+    let usage: DiskUsage?
+    let baseUsage: DiskUsage?
+    let legacyUsage: DiskUsage?
+    let available: Int?
+
+    init(_ profile: Profile) {
+        info = try? MachineInfo.read(profile.directory(.desktop))
+        bases = info == nil ? SystemBase.discover(profile) : []
+        available = try? profile.location.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+        usage = DiskUsage.measure(profile.root)
+        if let info, let base = try? SystemBase(profile: profile, build: info.version),
+           base.id == info.baseID, !Task.isCancelled {
+            baseUsage = DiskUsage.measure(base.directory, includeExclusive: false)
+        } else { baseUsage = nil }
+        legacyUsage = profile.installed(.gateway) ? DiskUsage.measure(profile.directory(.gateway), includeExclusive: false) : nil
     }
 }

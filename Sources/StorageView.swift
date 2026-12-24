@@ -5,11 +5,10 @@ struct StorageView: View {
     let profile: Profile
     @ObservedObject var manager: Manager
     @State private var showingIDs = false
-    private var installed: Bool { profile.installed(.desktop) }
 
     var body: some View {
         Panel("Рабочая система", "desktopcomputer") {
-            if installed {
+            if manager.installed {
                 HStack {
                     Label("macOS установлена", systemImage: "checkmark.circle.fill").foregroundStyle(Color.accent)
                     Spacer()
@@ -17,9 +16,9 @@ struct StorageView: View {
                 }
                 Hint("Устанавливайте программы в гостевой macOS. Доступ к файлам Mac настраивается в разделе «Папки и окна».")
             } else {
-                if !manager.bases.isEmpty {
+                if let bases = manager.storage?.bases, !bases.isEmpty {
                     Text("Готовая база на этом томе").fontWeight(.medium)
-                    ForEach(manager.bases) { base in
+                    ForEach(bases) { base in
                         HStack {
                             Label("macOS \(base.build) · \(base.capacity) ГиБ", systemImage: "square.on.square")
                             Spacer()
@@ -48,7 +47,7 @@ struct StorageView: View {
         }.disabled(manager.settingsLocked)
 
         Panel("Место на диске", "internaldrive") {
-            if let usage = manager.usage {
+            if let usage = manager.storage?.usage {
                 HStack(spacing: 26) {
                     metric("Собственные данные", usage.exclusive)
                     Divider().frame(height: 44)
@@ -66,15 +65,20 @@ struct StorageView: View {
                             }
                     }.frame(height: 7)
                 }
-                if let base = manager.baseUsage {
+                if let base = manager.storage?.baseUsage {
                     LabeledContent("Базовый образ на томе", value: DiskUsage.size(base.allocated))
                 }
-                if let legacy = manager.legacyUsage {
+                if let legacy = manager.storage?.legacyUsage {
                     Hint("В контейнере сохранился прежний диск шлюза macOS (\(DiskUsage.size(legacy.allocated))). Он не запускается и не удаляется автоматически.")
                 }
                 Hint("Собственные данные занимают блоки, которые не используются клонами и снимками APFS. Объёмы контейнера и базы пересекаются. Складывать их нельзя.")
             } else {
-                Hint("Не удалось прочитать размеры файлов. Проверьте подключение тома.")
+                if manager.storage == nil {
+                    Hint("Объём рассчитывается в фоне.")
+                } else {
+                    Hint("Не удалось прочитать размеры файлов. Проверьте подключение тома.")
+                    Button("Обновить") { manager.refreshStorage() }
+                }
             }
             if profile.mode == .protected {
                 LabeledContent("Linux-шлюз", value: "Без диска · 512 МиБ RAM")
@@ -82,7 +86,7 @@ struct StorageView: View {
             DisclosureGroup("Путь и идентификаторы", isExpanded: $showingIDs) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(profile.root.path).textSelection(.enabled).font(.caption.monospaced())
-                    if let info = try? MachineInfo.read(profile.directory(.desktop)) {
+                    if let info = manager.storage?.info {
                         Text("MAC \(info.mac)  ·  ID \(info.identity.base64EncodedString().prefix(24))…")
                             .font(.caption.monospaced()).textSelection(.enabled)
                         if let id = info.baseID { Hint("База \(id)") }
@@ -90,7 +94,6 @@ struct StorageView: View {
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
             }
         }
-        .task(id: manager.page) { manager.refreshStorage() }
     }
 
     private func metric(_ name: String, _ bytes: Int64?) -> some View {

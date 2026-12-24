@@ -4,7 +4,7 @@ struct Detail: View {
     @Binding var profile: Profile
     @ObservedObject var manager: Manager
     @ObservedObject var bridge: Bridge
-    @State private var filter = ""
+    @State private var choosingTimeZone = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -30,7 +30,7 @@ struct Detail: View {
                 // Native tables must measure inside the space left by the header and tabs.
                 GeometryReader { area in
                     Group {
-                        if manager.page == .events { journal }
+                        if manager.page == .events { JournalView(journal: manager.journal) }
                         else { GuestFiles(bridge: bridge, manager: manager) }
                     }
                     .frame(width: area.size.width, height: area.size.height)
@@ -80,7 +80,7 @@ struct Detail: View {
                     Label(manager.sleeping ? "Разбудить" : "Запустить", systemImage: manager.sleeping ? "sun.max.fill" : "play.fill")
                 }
                 .buttonStyle(.borderedProminent).controlSize(.large)
-                .disabled(manager.locked || !profile.installed(.desktop) ||
+                .disabled(manager.locked || !manager.installed ||
                           (profile.mode == .protected && profile.vpn?.active?.pinned != true))
             }
         }.padding(.horizontal, 26).padding(.vertical, 22)
@@ -116,9 +116,13 @@ struct Detail: View {
                 }
                 GridRow {
                     Text("Часовой пояс")
-                    Picker("", selection: $profile.timeZone) {
-                        ForEach(Array(Set(TimeZone.knownTimeZoneIdentifiers + ["UTC"])).sorted(), id: \.self) { Text($0).tag($0) }
-                    }.labelsHidden()
+                    Button { choosingTimeZone = true } label: {
+                        HStack {
+                            Text(profile.timeZone)
+                            Spacer()
+                            Image(systemName: "chevron.up.chevron.down").font(.caption)
+                        }
+                    }.popover(isPresented: $choosingTimeZone) { TimeZoneChooser(value: $profile.timeZone) }
                 }
                 GridRow {
                     Text("Ресурсы")
@@ -148,7 +152,7 @@ struct Detail: View {
         Panel("Язык, часовой пояс и удаление компонента", "opticaldisc") {
             Hint("Для применения языка и часового пояса откройте Install.command с диска Install и введите пароль администратора гостевой macOS. При выключенной интеграции команда также удалит компонент, при включённой — обновит.")
             Button("Запустить с установочным диском") { manager.start(.provision) }
-                .disabled(manager.settingsLocked || !profile.installed(.desktop))
+                .disabled(manager.settingsLocked || !manager.installed)
         }
     }
 
@@ -166,51 +170,31 @@ struct Detail: View {
             VPNView(profile: $profile, manager: manager).disabled(manager.settingsLocked)
         }
     }
+}
 
-    private var journal: some View {
-        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rows = manager.events.reversed().filter { query.isEmpty || $0.target.localizedCaseInsensitiveContains(query) }
-        return VStack(spacing: 10) {
-            HStack {
-                TextField("Поиск по домену или адресу", text: $filter).textFieldStyle(.roundedBorder)
-                Button("Очистить") { manager.events = []; filter = "" }.disabled(manager.events.isEmpty)
-            }
-            Group {
-                if !rows.isEmpty {
-                    eventTable(rows)
-                } else if query.isEmpty {
-                    ContentUnavailableView("Журнал пуст", systemImage: "list.bullet.rectangle",
-                                           description: Text("Здесь появятся сетевые события контейнера."))
-                } else {
-                    ContentUnavailableView {
-                        Label("Совпадений нет", systemImage: "magnifyingglass")
-                    } actions: {
-                        Button("Сбросить поиск") { filter = "" }
-                    }
-                }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            Hint("Последние 1 000 событий в памяти. Видны TCP-адреса и обычные DNS-запросы. HTTPS и защищённый DNS не расшифровываются. При высокой нагрузке часть событий пропускается.")
-        }.padding(20)
-    }
+private struct TimeZoneChooser: View {
+    @Binding var value: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
+    private static let zones = Array(Set(TimeZone.knownTimeZoneIdentifiers + ["UTC"])).sorted()
 
-    private func eventTable(_ rows: [Event]) -> some View {
-        Table(rows) {
-            TableColumn("Время") { item in Text(item.date.formatted(date: .omitted, time: .standard)).monospacedDigit() }.width(80)
-            TableColumn("Слой", value: \.source).width(78)
-            TableColumn("Тип", value: \.kind).width(48)
-            TableColumn("Назначение") { item in
-                Text(item.target).lineLimit(1).truncationMode(.middle).help(item.target)
-            }
-            TableColumn("Результат") { item in
-                switch item.result {
-                case "selected": Text("Выбран").foregroundStyle(.secondary)
-                case "connected": Text("Открыто").foregroundStyle(Color.accent)
-                case "online": Text("Проверен").foregroundStyle(Color.accent)
-                case "offline": Text("Блокировка").foregroundStyle(.orange)
-                case "blocked": Text("Запрещено").foregroundStyle(.orange)
-                default: Text("Не удалось").foregroundStyle(.orange)
+    var body: some View {
+        let matches = search.isEmpty ? Self.zones : Self.zones.filter { $0.localizedCaseInsensitiveContains(search) }
+        VStack(spacing: 10) {
+            TextField("Часовой пояс или город", text: $search).textFieldStyle(.roundedBorder)
+            ScrollViewReader { reader in
+                List(matches, id: \.self) { zone in
+                    Button { value = zone; dismiss() } label: {
+                        HStack {
+                            Text(zone)
+                            Spacer()
+                            if value == zone { Image(systemName: "checkmark").foregroundStyle(Color.accent) }
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
                 }
-            }.width(114)
-        }
+                .onAppear { reader.scrollTo(value, anchor: .center) }
+                .overlay { if matches.isEmpty { Text("Нет совпадений").foregroundStyle(.secondary) } }
+            }
+        }.frame(width: 290, height: 310).padding(12)
     }
 }
