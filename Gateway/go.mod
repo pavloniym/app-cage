@@ -5,7 +5,8 @@ go 1.26.0
 require (
 	github.com/insomniacslk/dhcp v0.0.0-20240710054256-ddd8a41251c9
 	github.com/vishvananda/netlink v1.3.1
-	golang.org/x/sys v0.36.0
+	golang.org/x/net v0.65.0
+	golang.org/x/sys v0.51.0
 	gvisor.dev/gvisor v0.0.0-20260413194555-9680d69bf798
 )
 

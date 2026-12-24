@@ -20,6 +20,7 @@ type bootstrap struct {
 	External string
 	Inside   string
 	Epoch    int64
+	Domain   string
 	Config   json.RawMessage
 }
 
@@ -120,7 +121,8 @@ func main() {
 	}
 	signal("BOOT")
 	var cfg bootstrap
-	if json.NewDecoder(io.LimitReader(console, 65536)).Decode(&cfg) != nil || len(cfg.Config) == 0 {
+	decoder := json.NewDecoder(io.LimitReader(console, 65536))
+	if decoder.Decode(&cfg) != nil || (cfg.Domain == "") == (len(cfg.Config) == 0) {
 		halt("profile")
 	}
 	// A freshly booted VM may not have a real-time clock for TLS verification.
@@ -133,6 +135,20 @@ func main() {
 	}
 	configure(cfg.External, "192.168.237.2/24", true)
 	configure(cfg.Inside, "192.168.238.2/24", false)
+	if cfg.Domain != "" {
+		ip, ok := resolveServer(cfg.Domain)
+		if !ok {
+			halt("dns")
+		}
+		signal("RESOLVED " + ip.String())
+		// The host first tears down the resolver-only uplink and pins a new
+		// one to this IPv4 and the original port. No Xray process exists yet.
+		var pinned struct{ Config json.RawMessage }
+		if decoder.Decode(&pinned) != nil || len(pinned.Config) == 0 {
+			halt("config")
+		}
+		cfg.Config = pinned.Config
+	}
 	if os.WriteFile("/run/xray.json", cfg.Config, 0400) != nil || os.Chown("/run/xray.json", 65534, 65534) != nil {
 		halt("config")
 	}

@@ -19,6 +19,7 @@ final class Network {
     private var processes: [Process] = []
     private var handles: [FileHandle] = []
     private var devices: [Role: [VZNetworkDeviceConfiguration]] = [:]
+    private var resolver: (process: Process, wire: FileHandle, adapter: String)?
     var onFailure: (() -> Void)?
     var onEvents: (([Event]) -> Void)?
 
@@ -50,11 +51,37 @@ final class Network {
             try start("CageUplink", ["direct"], input: connect(.desktop, mac: info.mac))
         case .protected:
             guard let vpn else { throw CageError("Выберите профиль VPN.") }
-            try start("CageVPN", [profile.adapter, vpn.endpoint], input: connect(.gateway, mac: vpn.external))
+            let wire = try connect(.gateway, mac: vpn.external)
+            if vpn.needsDNS {
+                // The two restricted helpers never share a live session. Retain the
+                // NIC while switching processes, not the resolver's TCP sockets.
+                let fd = fcntl(wire.fileDescriptor, F_DUPFD_CLOEXEC, 3)
+                guard fd >= 0 else { throw CageError("Не удалось подготовить канал DNS.") }
+                let process = try start("CageVPN", [profile.adapter, "1.1.1.1:443"],
+                                        input: FileHandle(fileDescriptor: fd, closeOnDealloc: true), label: "DoH")
+                resolver = (process, wire, profile.adapter)
+            } else {
+                try start("CageVPN", [profile.adapter, vpn.endpoint], input: wire)
+            }
             let work = try connect(.desktop, mac: info.mac)
             let inside = try connect(.gateway, mac: vpn.inside)
             try start("CageLink", ["10808"], input: work, output: inside)
         }
+    }
+
+    @MainActor
+    func pinVPN(to endpoint: String) async throws {
+        guard let resolver, resolver.process.isRunning else { throw CageError("Канал DNS недоступен.") }
+        processes.removeAll { $0 === resolver.process }
+        resolver.process.terminate()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while resolver.process.isRunning {
+            guard ContinuousClock.now < deadline else { throw CageError("Не удалось закрыть канал DNS.") }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard self.resolver?.process === resolver.process else { throw CageError("Запуск шлюза отменён.") }
+        self.resolver = nil
+        try start("CageVPN", [resolver.adapter, endpoint], input: resolver.wire)
     }
 
     private func connect(_ role: Role, mac: String?) throws -> FileHandle {
@@ -82,7 +109,9 @@ final class Network {
         return ends[1]
     }
 
-    private func start(_ name: String, _ arguments: [String], input: FileHandle, output: FileHandle? = nil) throws {
+    @discardableResult
+    private func start(_ name: String, _ arguments: [String], input: FileHandle, output: FileHandle? = nil,
+                       label: String? = nil) throws -> Process {
         defer { try? input.close(); try? output?.close() }
         guard let url = Bundle.main.url(forAuxiliaryExecutable: name) else {
             throw CageError("Не найден сетевой модуль \(name).")
@@ -93,14 +122,17 @@ final class Network {
         helper.environment = ["GOMAXPROCS": "2"]
         helper.standardInput = input
         helper.standardOutput = output ?? FileHandle.nullDevice
-        helper.terminationHandler = { [weak self] _ in
-            DispatchQueue.main.async { [weak self] in self?.onFailure?() }
+        helper.terminationHandler = { [weak self] process in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.processes.contains(where: { $0 === process }) else { return }
+                self.onFailure?()
+            }
         }
         let pipe = Pipe()
         helper.standardError = pipe
         try helper.run()
         let input = pipe.fileHandleForReading
-        let label = name == "CageLink" ? "Рабочая" : name == "CageVPN" ? "Шлюз" : "Выход"
+        let label = label ?? (name == "CageLink" ? "Рабочая" : name == "CageVPN" ? "Шлюз" : "Выход")
         DispatchQueue.global(qos: .utility).async { [weak self] in
             var buffer = Data()
             while let data = try? input.read(upToCount: 32768), !data.isEmpty {
@@ -120,11 +152,13 @@ final class Network {
             }
         }
         processes.append(helper)
+        return helper
     }
 
     func close() {
         onFailure = nil
         onEvents = nil
+        resolver = nil
         for process in processes where process.isRunning { process.terminate() }
         processes.removeAll()
         devices.removeAll()

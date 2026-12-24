@@ -7,12 +7,14 @@ import (
 	"net/netip"
 	"syscall"
 	"time"
+
+	"app-cage/gateway/internal/policy"
 )
 
 var adapter string
 
 func dial(target netip.AddrPort) (stream, error) {
-	if !public(target.Addr()) || !allowed(target) {
+	if !policy.Public(target.Addr()) || !allowed(target) {
 		return nil, errDenied
 	}
 	addrs, err := net.InterfaceAddrs()

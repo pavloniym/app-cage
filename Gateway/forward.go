@@ -8,6 +8,8 @@ import (
 	"net/netip"
 	"time"
 
+	"app-cage/gateway/internal/policy"
+
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -17,13 +19,6 @@ var (
 	resolver = netip.MustParseAddrPort("1.1.1.1:53")
 	sessions = make(chan struct{}, 384)
 	queries  = make(chan struct{}, 48)
-	reserved = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
-		netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
-		netip.MustParsePrefix("192.88.99.0/24"), netip.MustParsePrefix("198.18.0.0/15"),
-		netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
-		netip.MustParsePrefix("240.0.0.0/4"),
-	}
 )
 
 var errDenied = errors.New("destination denied")
@@ -40,18 +35,6 @@ type stream interface {
 	CloseWrite() error
 }
 
-func public(ip netip.Addr) bool {
-	if !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() {
-		return false
-	}
-	for _, prefix := range reserved {
-		if prefix.Contains(ip) {
-			return false
-		}
-	}
-	return true
-}
-
 func forwardTCP(req *tcp.ForwarderRequest) {
 	select {
 	case sessions <- struct{}{}:
@@ -64,7 +47,7 @@ func forwardTCP(req *tcp.ForwarderRequest) {
 	target := netip.AddrPortFrom(netip.AddrFrom4(id.LocalAddress.As4()), id.LocalPort)
 	if id.LocalAddress == router && id.LocalPort == 53 {
 		target = resolver
-	} else if !public(target.Addr()) || target.Port() == 0 {
+	} else if !policy.Public(target.Addr()) || target.Port() == 0 {
 		emit("TCP", target.String(), "blocked")
 		req.Complete(true)
 		return

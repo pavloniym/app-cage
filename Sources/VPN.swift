@@ -62,9 +62,12 @@ struct VPNSecret: Codable {
 // Build the complete Xray configuration from accepted fields only. An imported
 // link cannot supply inbound listeners, DNS servers, routes or a direct fallback.
 struct VPNConnection {
-    let endpoint: String
+    let server: String
+    let port: Int
+    var endpoint: String { "\(server):\(port)" }
+    var needsDNS: Bool { !Self.publicIPv4(server) }
     let transport: String
-    let config: [String: Any]
+    private let configuration: (String) -> [String: Any]
     let external = VZMACAddress.randomLocallyAdministered().string
     let inside = VZMACAddress.randomLocallyAdministered().string
 
@@ -82,10 +85,18 @@ struct VPNConnection {
             throw CageError("Нужна ссылка vless:// или trojan:// с адресом и портом сервера.")
         }
         let override = secret.address.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ip = override.isEmpty ? host : override
-        guard Self.publicIPv4(ip) else {
-            throw CageError("Для домена укажите публичный IPv4 сервера вручную. DNS основного Mac не используется.")
+        if !override.isEmpty {
+            guard Self.publicIPv4(override) else { throw CageError("Введите публичный IPv4 без порта.") }
+            server = override
+        } else if Self.publicIPv4(host) {
+            server = host
+        } else {
+            guard let domain = url.url?.host?.lowercased(), Self.validDomain(domain) else {
+                throw CageError("В ссылке нужен домен или публичный IPv4 сервера. IPv6 не поддерживается.")
+            }
+            server = domain
         }
+        self.port = port
         var values = [String: String]()
         for item in url.queryItems ?? [] {
             guard values[item.name] == nil else { throw CageError("Повторяющийся параметр ссылки VPN.") }
@@ -128,7 +139,7 @@ struct VPNConnection {
             stream["grpcSettings"] = ["serviceName": values["serviceName"] ?? "", "authority": values["authority"] ?? sni,
                                       "multiMode": values["mode"] == "multi"] as [String: Any]
         }
-        var settings: [String: Any] = ["address": ip, "port": port]
+        var settings: [String: Any] = ["port": port]
         if proto == "vless" {
             let flow = values["flow"] ?? ""
             guard ["", "xtls-rprx-vision", "xtls-rprx-vision-udp443"].contains(flow),
@@ -139,18 +150,44 @@ struct VPNConnection {
         } else { settings["password"] = credential }
         let inbound: [String: Any] = ["listen": "192.168.238.2", "port": 10808, "protocol": "socks",
                                       "settings": ["auth": "noauth", "udp": false] as [String: Any]]
-        let outbound: [String: Any] = ["protocol": proto, "settings": settings, "streamSettings": stream]
-        config = ["log": ["loglevel": "none"], "inbounds": [inbound], "outbounds": [outbound]]
-        endpoint = "\(ip):\(port)"
+        configuration = { ip in
+            var destination = settings
+            destination["address"] = ip
+            let outbound: [String: Any] = ["protocol": proto, "settings": destination, "streamSettings": stream]
+            return ["log": ["loglevel": "none"], "inbounds": [inbound], "outbounds": [outbound]]
+        }
         transport = "\(proto.uppercased()) · \(security.uppercased()) · \(method.uppercased())"
     }
 
     func bootstrap() throws -> Data {
-        let packet: [String: Any] = ["External": external.lowercased(), "Inside": inside.lowercased(),
-                                    "Epoch": Int(Date().timeIntervalSince1970), "Config": config]
+        var packet: [String: Any] = ["External": external.lowercased(), "Inside": inside.lowercased(),
+                                    "Epoch": Int(Date().timeIntervalSince1970)]
+        if needsDNS { packet["Domain"] = server }
+        else { packet["Config"] = configuration(server) }
+        return try Self.encode(packet)
+    }
+
+    // Send credentials only after the temporary resolver uplink has been closed.
+    func resolved(_ ip: String) throws -> (endpoint: String, packet: Data) {
+        guard needsDNS, Self.publicIPv4(ip) else {
+            throw CageError("Linux-шлюз не получил публичный IPv4 сервера VPN.")
+        }
+        return ("\(ip):\(port)", try Self.encode(["Config": configuration(ip)]))
+    }
+
+    private static func encode(_ packet: [String: Any]) throws -> Data {
         let data = try JSONSerialization.data(withJSONObject: packet)
         guard data.count < 32768 else { throw CageError("Слишком большой профиль VPN.") }
         return data + Data([10])
+    }
+
+    private static func validDomain(_ name: String) -> Bool {
+        let labels = name.split(separator: ".", omittingEmptySubsequences: false)
+        guard name.utf8.count <= 253, labels.count > 1, labels.last?.contains(where: \.isLetter) == true else { return false }
+        return labels.allSatisfy { label in
+            (1...63).contains(label.utf8.count) && label.first != "-" && label.last != "-" &&
+                label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        }
     }
 
     private static func publicIPv4(_ ip: String) -> Bool {

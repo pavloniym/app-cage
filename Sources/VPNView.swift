@@ -77,7 +77,7 @@ struct VPNView: View {
                     Text(name).tag(name)
                 }
             }
-            Hint("Шлюз работает в памяти без отдельного диска. Доступ разрешён только к IP и порту активного профиля. При отказе шлюза переход на прямую сеть отключён.")
+            Hint("Для домена Linux сначала получает IPv4 через DNS-over-HTTPS. Затем шлюзу доступен только IP и порт VPN-сервера. При сбое прямой выход не включается.")
             Hint("Если выбран конкретный адаптер, новые соединения при его недоступности блокируются. Внешний IP VPN этим параметром не проверяется.")
         }
     }
@@ -89,6 +89,8 @@ private struct VPNEditor: View {
     @State private var name: String
     @State private var link = ""
     @State private var address = ""
+    @State private var savedAddress: String?
+    @State private var manual = false
     @State private var error: String?
     @Environment(\.dismiss) private var dismiss
 
@@ -104,38 +106,61 @@ private struct VPNEditor: View {
                 .font(.title2.bold())
             Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 14) {
                 GridRow {
-                    Text("Название")
-                    TextField("Мой сервер", text: $name)
-                }
-                GridRow {
                     Text("Ссылка")
                     SecureField(original.name.isEmpty ? "vless:// или trojan://" : "Оставьте пустым для сохранения ссылки", text: $link)
+                        .onChange(of: link.isEmpty) { _, empty in
+                            guard let savedAddress, !savedAddress.isEmpty else { return }
+                            address = empty ? savedAddress : ""
+                            manual = !address.isEmpty
+                        }
                 }
                 GridRow {
-                    Text("IPv4 сервера")
-                    TextField(original.endpoint.isEmpty ? "Если в ссылке указан домен" : original.endpoint, text: $address)
+                    Text("Название")
+                    TextField("Необязательно, по умолчанию адрес сервера", text: $name)
+                }
+                GridRow {
+                    Text("")
+                    Toggle("Указать IPv4 вручную", isOn: $manual)
+                }
+                if manual {
+                    GridRow {
+                        Text("IPv4 сервера")
+                        TextField("Публичный IPv4 без порта", text: $address)
+                    }
                 }
             }.textFieldStyle(.roundedBorder)
-            Hint("Используйте ссылку одного сервера с TLS или REALITY. Для домена укажите IPv4, чтобы не запрашивать DNS на Mac. Имя для TLS берётся из ссылки.")
+            Hint(manual ? "Шлюз подключится к заданному IPv4 без DNS-запроса. Имя TLS берётся из ссылки." :
+                 "Если в ссылке указан домен, Linux-шлюз перед запуском VPN запросит его IPv4 у Cloudflare по HTTPS. DNS основного Mac не используется.")
             Hint("Ссылка сохраняется в Связке ключей. Название, адрес и тип соединения видны в настройках контейнера.")
             if let error { Text(error).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 Spacer()
                 Button("Отмена") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Сохранить") { save() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled((link.isEmpty && savedAddress == nil) || (manual && address.isEmpty))
             }
         }.frame(width: 485).padding(26)
+        .onAppear {
+            guard !original.name.isEmpty else { return }
+            do {
+                address = try VPNSecret.read(original.id).address.trimmingCharacters(in: .whitespacesAndNewlines)
+                savedAddress = address
+                manual = !address.isEmpty
+            } catch { self.error = error.localizedDescription }
+        }
     }
 
     private func save() {
         do {
-            guard !name.contains("://") else { throw CageError("Вставьте ссылку в защищённое поле и задайте отдельное название.") }
+            guard !name.contains("://") else { throw CageError("Вставьте ссылку в защищённое поле.") }
             let previous = link.isEmpty && !original.name.isEmpty ? try VPNSecret.read(original.id) : nil
-            let secret = VPNSecret(link: previous?.link ?? link, address: address.isEmpty ? previous?.address ?? "" : address)
+            let pin = manual ? address.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            guard !manual || !pin.isEmpty else { throw CageError("Введите IPv4 или выключите ручную настройку.") }
+            let secret = VPNSecret(link: previous?.link ?? link, address: pin)
             let connection = try VPNConnection(secret: secret)
+            let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
             try secret.store(original.id)
-            commit(VPNProfile(id: original.id, name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            commit(VPNProfile(id: original.id, name: title.isEmpty ? connection.server : title,
                               endpoint: connection.endpoint, transport: connection.transport))
             link = ""
             dismiss()

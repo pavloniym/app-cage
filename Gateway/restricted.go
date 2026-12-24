@@ -6,6 +6,8 @@ import (
 	"log"
 	"net/netip"
 	"os"
+
+	"app-cage/gateway/internal/policy"
 )
 
 // No option in this executable permits an unrestricted uplink.
@@ -17,7 +19,7 @@ func initPolicy() {
 	}
 	adapter = os.Args[1]
 	addr, err := netip.ParseAddrPort(os.Args[2])
-	if err != nil || !public(addr.Addr()) || addr.Port() == 0 {
+	if err != nil || !policy.Public(addr.Addr()) || addr.Port() == 0 {
 		log.Fatal("invalid destination")
 	}
 	permitted = addr

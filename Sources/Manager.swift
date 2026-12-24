@@ -266,11 +266,11 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
                 }
                 try network.prepare(profile, launch: action, info: info, vpn: vpn)
                 if let vpn {
-                    activity = "Загрузка Linux и запуск Xray…"
+                    activity = vpn.needsDNS ? "Linux-шлюз определяет IPv4 и запускает Xray…" : "Загрузка Linux и запуск Xray…"
                     let router = Router()
                     self.router = router
                     router.onFailure = { [weak self] in self?.disconnect() }
-                    try await router.start(connection: vpn, interfaces: network.interfaces(for: .gateway))
+                    try await router.start(connection: vpn, network: network)
                 }
                 guard !networkFailed else { throw CageError("Сетевой канал недоступен.") }
                 activity = "Запуск рабочей macOS…"

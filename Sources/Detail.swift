@@ -27,8 +27,15 @@ struct Detail: View {
             }
             Divider()
             switch manager.page {
-            case .events: journal
-            case .files: GuestFiles(bridge: bridge, active: manager.running, integrated: profile.integration)
+            case .events, .files:
+                // Native tables must measure inside the space left by the header and tabs.
+                GeometryReader { area in
+                    Group {
+                        if manager.page == .events { journal }
+                        else { GuestFiles(bridge: bridge, active: manager.running, integrated: profile.integration) }
+                    }
+                    .frame(width: area.size.width, height: area.size.height)
+                }
             default:
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
@@ -214,7 +221,7 @@ struct Detail: View {
                 ForEach(NetworkMode.allCases) { mode in Text(mode.title).tag(mode) }
             }.pickerStyle(.segmented).labelsHidden().disabled(manager.locked)
             Hint(route)
-            Hint("В сетевых режимах доступны TCP по IPv4 и DNS через TCP к 1.1.1.1. IPv6, QUIC и прочий UDP закрыты. Сетевой режим меняется после выключения.")
+            Hint("Для рабочей macOS доступны TCP по IPv4 и DNS через TCP к 1.1.1.1. IPv6, QUIC и прочий UDP закрыты. Сетевой режим меняется после выключения.")
         }
         if profile.mode == .protected {
             VPNView(profile: $profile).disabled(manager.locked)
@@ -222,22 +229,47 @@ struct Detail: View {
     }
 
     private var journal: some View {
-        VStack(spacing: 10) {
+        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rows = manager.events.reversed().filter { query.isEmpty || $0.target.localizedCaseInsensitiveContains(query) }
+        return VStack(spacing: 10) {
             HStack {
                 TextField("Поиск по домену или адресу", text: $filter).textFieldStyle(.roundedBorder)
-                Button("Очистить") { manager.events = [] }
+                Button("Очистить") { manager.events = []; filter = "" }.disabled(manager.events.isEmpty)
             }
-            Table(manager.events.reversed().filter { filter.isEmpty || $0.target.localizedCaseInsensitiveContains(filter) }) {
-                TableColumn("Время") { item in Text(item.date.formatted(date: .omitted, time: .standard)).monospacedDigit() }.width(80)
-                TableColumn("Слой", value: \.source).width(78)
-                TableColumn("Тип", value: \.kind).width(48)
-                TableColumn("Назначение", value: \.target)
-                TableColumn("Соединение") { item in
-                    Text(item.result == "connected" ? "Открыто" : item.result == "blocked" ? "Запрещено" : "Не удалось")
-                        .foregroundStyle(item.result == "connected" ? Color.accent : .orange)
-                }.width(114)
-            }
+            Group {
+                if !rows.isEmpty {
+                    eventTable(rows)
+                } else if query.isEmpty {
+                    ContentUnavailableView("Журнал пуст", systemImage: "list.bullet.rectangle",
+                                           description: Text("Здесь появятся сетевые события контейнера."))
+                } else {
+                    ContentUnavailableView {
+                        Label("Совпадений нет", systemImage: "magnifyingglass")
+                    } actions: {
+                        Button("Сбросить поиск") { filter = "" }
+                    }
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
             Hint("Последние 1 000 событий в памяти. Видны TCP-адреса и обычные DNS-запросы. HTTPS и защищённый DNS не расшифровываются. При высокой нагрузке часть событий пропускается.")
         }.padding(20)
+    }
+
+    private func eventTable(_ rows: [Event]) -> some View {
+        Table(rows) {
+            TableColumn("Время") { item in Text(item.date.formatted(date: .omitted, time: .standard)).monospacedDigit() }.width(80)
+            TableColumn("Слой", value: \.source).width(78)
+            TableColumn("Тип", value: \.kind).width(48)
+            TableColumn("Назначение") { item in
+                Text(item.target).lineLimit(1).truncationMode(.middle).help(item.target)
+            }
+            TableColumn("Результат") { item in
+                switch item.result {
+                case "connected": Text("Открыто").foregroundStyle(Color.accent)
+                case "resolved": Text("IPv4 получен").foregroundStyle(Color.accent)
+                case "blocked": Text("Запрещено").foregroundStyle(.orange)
+                default: Text("Не удалось").foregroundStyle(.orange)
+                }
+            }.width(114)
+        }
     }
 }
