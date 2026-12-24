@@ -120,8 +120,14 @@ final class Network {
         let input = pipe.fileHandleForReading
         DispatchQueue.global(qos: .utility).async { [weak self] in
             var buffer = Data()
-            while let data = try? input.read(upToCount: 32768), !data.isEmpty {
-                buffer.append(data)
+            // Read a single pipe chunk per syscall. A short VPN state record
+            // must reach the launch gate without waiting for another log line.
+            var chunk = [UInt8](repeating: 0, count: 32768)
+            while true {
+                let count = chunk.withUnsafeMutableBytes { Darwin.read(input.fileDescriptor, $0.baseAddress, $0.count) }
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { break }
+                buffer.append(contentsOf: chunk.prefix(count))
                 var batch = [Event]()
                 while let end = buffer.firstIndex(of: 10) {
                     let line = buffer.prefix(upTo: end)
@@ -141,6 +147,10 @@ final class Network {
                         self.onEvents?(batch)
                     }
                 }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.processes.contains(where: { $0 === helper }) else { return }
+                self.onFailure?()
             }
         }
         processes.append(helper)
