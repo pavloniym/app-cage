@@ -46,6 +46,7 @@ struct VPNView: View {
                     .disabled(collection.active?.pinned != true)
             }
             if let result = manager.vpnCheck { Hint(result) }
+            Hint("Шлюз подключается к VPN-серверу через Wi-Fi или Ethernet в обход VPN на Mac. Сервер видит внешний IP этой сети.")
             DisclosureGroup("Дополнительно") {
                 Picker("Сетевой интерфейс Mac", selection: $profile.adapter) {
                     Text("Автоматически").tag("")
@@ -53,7 +54,7 @@ struct VPNView: View {
                         Text(name).tag(name)
                     }
                 }
-                Hint("При выборе конкретного интерфейса соединение с VPN возможно только через него.")
+                Hint("Автоматический выбор учитывает порядок сетевых служб macOS. При потере выбранного интерфейса выход блокируется.")
             }
             if let error { Hint(error) }
         }
@@ -136,7 +137,7 @@ private struct VPNEditor: View {
                 }
             }.textFieldStyle(.roundedBorder)
             Hint(manual ? "Имя TLS берётся из ссылки. Чтобы заново определить IPv4 по домену, снимите флажок и сохраните профиль." :
-                 "Если в ссылке домен, при сохранении отдельный Linux-шлюз один раз запросит IPv4 у Cloudflare по HTTPS вне VPN. При запуске контейнера используется только сохранённый IP.")
+                 "Если в ссылке домен, при сохранении шлюз один раз запросит IPv4 у Cloudflare по HTTPS через Wi-Fi или Ethernet, вне VPN Mac. При запуске используется сохранённый IP.")
             Hint("Ссылка сохраняется в Связке ключей. Название, адрес и тип соединения видны в настройках контейнера.")
             if let error { Text(error).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
             HStack {

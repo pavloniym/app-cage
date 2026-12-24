@@ -264,8 +264,8 @@ final class Manager: NSObject, ObservableObject, NSApplicationDelegate, @preconc
         Task {
             defer { cleanup(); activity = nil }
             do {
-                _ = try await startVPN(profile, mac: VZMACAddress.randomLocallyAdministered().string)
-                vpnCheck = "Проверка пройдена. Получен DNS-ответ через VPN. Шлюз выключен."
+                let network = try await startVPN(profile, mac: VZMACAddress.randomLocallyAdministered().string)
+                vpnCheck = "VPN работает через \(network.uplink). Получен DNS-ответ через туннель. Проверка завершена, шлюз выключен."
             } catch { self.error = error.localizedDescription }
         }
     }

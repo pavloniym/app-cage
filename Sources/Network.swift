@@ -1,4 +1,5 @@
 import Foundation
+import SystemConfiguration
 import Virtualization
 
 enum Launch {
@@ -20,6 +21,7 @@ final class Network {
     private var handles: [FileHandle] = []
     private var devices: [Role: [VZNetworkDeviceConfiguration]] = [:]
     private var inside: FileHandle?
+    private(set) var uplink = ""
     private(set) var online = false
     var onState: ((Bool) -> Void)?
     var onFailure: (() -> Void)?
@@ -30,15 +32,58 @@ final class Network {
         guard getifaddrs(&head) == 0, let head else { return [] }
         defer { freeifaddrs(head) }
         var result = Set<String>()
+        let required = UInt32(IFF_UP | IFF_RUNNING)
         var cursor: UnsafeMutablePointer<ifaddrs>? = head
         while let node = cursor {
             let item = node.pointee
             cursor = item.ifa_next
-            guard item.ifa_addr?.pointee.sa_family == sa_family_t(AF_INET), item.ifa_flags & UInt32(IFF_UP) != 0 else { continue }
+            guard let address = item.ifa_addr, address.pointee.sa_family == sa_family_t(AF_INET),
+                  item.ifa_flags & required == required,
+                  item.ifa_flags & UInt32(IFF_LOOPBACK | IFF_POINTOPOINT) == 0 else { continue }
             let name = String(cString: item.ifa_name)
-            if name.hasPrefix("en") { result.insert(name) }
+            guard name.hasPrefix("en"), Int(name.dropFirst(2)) != nil else { continue }
+            let ip = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+            }
+            if ip != 0 && ip >> 16 != 0xa9fe { result.insert(name) }
         }
         return result.sorted()
+    }
+
+    // The route to the VPN server can itself point into a host VPN. Select
+    // the underlying IPv4 service before starting either gateway process.
+    private static func resolveAdapter(_ requested: String) throws -> String {
+        let available = Set(adapters)
+        if !requested.isEmpty {
+            guard available.contains(requested) else {
+                throw CageError("Интерфейс \(requested) недоступен. Проверьте подключение или выберите другой интерфейс в настройках сети.")
+            }
+            return requested
+        }
+
+        guard let store = SCDynamicStoreCreate(nil, "App Cage" as CFString, nil, nil) else {
+            throw CageError("Не удалось прочитать настройки сети macOS.")
+        }
+        func values(_ key: CFString) -> [String: Any] {
+            SCDynamicStoreCopyValue(store, key) as? [String: Any] ?? [:]
+        }
+        let state = values(SCDynamicStoreKeyCreateNetworkGlobalEntity(nil, kSCDynamicStoreDomainState, kSCEntNetIPv4))
+        if let primary = state[kSCDynamicStorePropNetPrimaryInterface as String] as? String, available.contains(primary) {
+            return primary
+        }
+
+        // A full-tunnel VPN may advertise utun as the primary service.
+        // Respect macOS service order instead of guessing that en0 is Wi-Fi.
+        let setup = values(SCDynamicStoreKeyCreateNetworkGlobalEntity(nil, kSCDynamicStoreDomainSetup, kSCEntNetIPv4))
+        for id in setup[kSCPropNetServiceOrder as String] as? [String] ?? [] {
+            let key = SCDynamicStoreKeyCreateNetworkServiceEntity(nil, kSCDynamicStoreDomainState, id as CFString, kSCEntNetIPv4)
+            let service = values(key)
+            if let name = service[kSCPropInterfaceName as String] as? String, available.contains(name),
+               let router = service[kSCPropNetIPv4Router as String] as? String, !router.isEmpty {
+                return name
+            }
+        }
+        throw CageError("Нет подключения Wi-Fi или Ethernet с IPv4. Сеть контейнера заблокирована.")
     }
 
     func interfaces(for role: Role) -> [VZNetworkDeviceConfiguration] {
@@ -47,9 +92,11 @@ final class Network {
 
     // A resolver VM is disposable. It never has a desktop link or credentials.
     func prepareGateway(_ vpn: VPNConnection, adapter: String) throws {
+        uplink = try Self.resolveAdapter(adapter)
         let wire = try connect(.gateway, mac: vpn.external)
         let destination = vpn.needsDNS ? "1.1.1.1:443" : vpn.endpoint
-        try start("CageVPN", [adapter, destination], input: wire, label: vpn.needsDNS ? "DoH" : "Шлюз")
+        try start("CageVPN", [uplink, destination], input: wire, label: vpn.needsDNS ? "DoH" : "Шлюз")
+        onEvents?([Event(source: "Шлюз", kind: "Канал", target: uplink, result: "selected")])
         if !vpn.needsDNS { inside = try connect(.gateway, mac: vpn.inside) }
     }
 
@@ -65,7 +112,7 @@ final class Network {
                 throw CageError("Сетевой модуль остановлен. Выход заблокирован.")
             }
             guard ContinuousClock.now < deadline else {
-                throw CageError("Нет ответа от 1.1.1.1:53 через VPN. Проверьте профиль и доступ к DNS по TCP на сервере.")
+                throw CageError("Туннель через \(uplink) не прошёл проверку. Проверьте доступность VPN-сервера, параметры профиля и доступ к 1.1.1.1:53 по TCP через VPN.")
             }
             try await Task.sleep(for: .milliseconds(100))
         }

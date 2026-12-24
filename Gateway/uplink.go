@@ -26,22 +26,23 @@ func dial(target netip.AddrPort) (stream, error) {
 			return nil, errDenied
 		}
 	}
+	// Never let an unbound socket inherit a host VPN route, including on
+	// reconnect. A disappearing interface must fail the dial instead.
+	iface, err := net.InterfaceByName(adapter)
+	if err != nil || iface.Index <= 0 || iface.Flags&net.FlagUp == 0 ||
+		iface.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
+		return nil, errDenied
+	}
 	d := net.Dialer{Timeout: 12 * time.Second}
-	if adapter != "" {
-		iface, err := net.InterfaceByName(adapter)
-		if err != nil || iface.Flags&net.FlagUp == 0 {
-			return nil, errDenied
+	d.Control = func(_, _ string, raw syscall.RawConn) error {
+		var bindErr error
+		err := raw.Control(func(fd uintptr) {
+			bindErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_BOUND_IF, iface.Index)
+		})
+		if err != nil {
+			return err
 		}
-		d.Control = func(_, _ string, raw syscall.RawConn) error {
-			var bindErr error
-			err := raw.Control(func(fd uintptr) {
-				bindErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_BOUND_IF, iface.Index)
-			})
-			if err != nil {
-				return err
-			}
-			return bindErr
-		}
+		return bindErr
 	}
 	conn, err := d.Dial("tcp4", target.String())
 	if err != nil {

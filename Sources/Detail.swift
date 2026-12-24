@@ -211,6 +211,7 @@ struct Detail: View {
             }
             TableColumn("Результат") { item in
                 switch item.result {
+                case "selected": Text("Выбран").foregroundStyle(.secondary)
                 case "connected": Text("Открыто").foregroundStyle(Color.accent)
                 case "online": Text("Проверен").foregroundStyle(Color.accent)
                 case "offline": Text("Блокировка").foregroundStyle(.orange)

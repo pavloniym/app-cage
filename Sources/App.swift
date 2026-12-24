@@ -113,7 +113,7 @@ struct Library: View {
     @ObservedObject var manager: Manager
     @State private var removing = false
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
             if let role = manager.viewing, let vm = manager.machines[role] {
                 Console(vm: vm, role: role, manager: manager, bridge: manager.bridge)
             } else {
@@ -134,6 +134,13 @@ struct Library: View {
                         }
                     }
                 }
+            }
+            if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                Divider()
+                Text("App Cage \(version)")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16).padding(.vertical, 4)
             }
         }
         .sheet(isPresented: $manager.choosingWindow) { GuestLauncher(manager: manager, bridge: manager.bridge) }
